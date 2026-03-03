@@ -51,7 +51,7 @@ try:
         for (x, y, w, h) in faces:
             cv2.rectangle(img, (x, y), (x + w, y + h), (255, 0, 0), 3)
 
-        cv2.imshow('Face Detection', img)
+        cv2.imshow('Phát hiện khuôn mặt học sinh', img)
 
         if cv2.waitKey(1) & 0xFF == ord('q'):
             print("[INFO] Exiting on user request.")

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Script để tự động download các model files cần thiết cho Driver Drowsiness Detection System
+Script để tự động download các model files cần thiết cho Hệ thống giám sát tập trung học sinh
 """
 
 import os
@@ -57,7 +57,7 @@ def get_file_size(filepath):
 def main():
     """Main function để download tất cả models cần thiết"""
     print("="*70)
-    print("   🚗 DRIVER DROWSINESS DETECTION - MODEL DOWNLOADER 🚗")
+    print("   HỆ THỐNG GIÁM SÁT TẬP TRUNG HỦC SINH - MODEL DOWNLOADER")
     print("="*70)
     
     # Tạo thư mục models nếu chưa có

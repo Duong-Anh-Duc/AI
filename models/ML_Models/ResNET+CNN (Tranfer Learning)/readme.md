@@ -1,123 +1,127 @@
-# Eye Drowsiness Detection using ResNet50
+# Phát Hiện Ngủ Gật Bằng ResNet50
 
-A deep learning project for detecting driver drowsiness by classifying eye states as "awake" or "sleepy" using transfer learning with ResNet50.
+Một dự án học sâu để phát hiện ngủ gật bằng cách phân loại trạng thái mắt là "tỉnh táo" hoặc "ngủ gật" sử dụng transfer learning với ResNet50.
 
-## 🎯 Project Overview
+## Tổng Quan Dự Án
 
-This project implements a binary classification model to detect drowsiness in drivers by analyzing eye images. The model achieves **98.5% validation accuracy** using a pre-trained ResNet50 backbone with custom classification layers.
+Dự án này triển khai một mô hình phân loại nhị phân để phát hiện ngủ gật bằng cách phân tích ảnh mắt. Mô hình đạt được độ chính xác xác thực là 98.5% sử dụng ResNet50 pre-trained có kết hợp các lớp phân loại tùy chỉnh.
 
-### Key Features
-- **Transfer Learning**: Utilizes pre-trained ResNet50 from ImageNet
-- **Binary Classification**: Classifies eyes as "awake" or "sleepy"
-- **High Accuracy**: Achieves 98.5% validation accuracy
-- **GPU Optimized**: Configured for Google Colab with GPU acceleration
-- **Production Ready**: Saved model ready for deployment
+### Tính Năng Chính
+- Transfer Learning: Sử dụng ResNet50 pre-trained từ ImageNet
+- Phân loại nhị phân: Phân loại mắt là "tỉnh táo" hoặc "ngủ gật"
+- Độ chính xác cao: Đạt 98.5% độ chính xác xác thực
+- Tối ưu GPU: Cấu hình cho Google Colab với gia tốc GPU
+- Sẵn sàng sản xuất: Mô hình đã lưu sẵn để triển khai
 
-## 📊 Model Performance
+## Hiệu Suất Mô Hình
 
-| Metric | Training | Validation |
+| Chỉ Số | Huấn Luyện | Xác Thực |
 |--------|----------|------------|
-| **Accuracy** | 97.76% | 98.50% |
-| **Loss** | 0.0600 | 0.0415 |
+| Độ Chính Xác | 97.76% | 98.50% |
+| Loss | 0.0600 | 0.0415 |
 
-## 🗂️ Dataset
+## Dataset
 
-The project uses the **MRL Eye Dataset** from Kaggle containing:
-- **Training Set**: 50,937 images (80/20 split for train/validation)
-- **Validation Set**: 16,980 images  
-- **Classes**: 2 (awake, sleepy)
-- **Image Size**: 224×224 pixels
+Dự án sử dụng MRL Eye Dataset từ Kaggle chứa:
+- Tập Huấn Luyện: 50,937 ảnh (chia 80/20 cho huấn luyện/xác thực)
+- Tập Xác Thực: 16,980 ảnh  
+- Lớp: 2 (tỉnh táo, ngủ gật)
+- Kích Thước Ảnh: 224x224 pixels
 
-**Dataset Source**: [MRL Eye Dataset on Kaggle](https://www.kaggle.com/datasets/akashshingha850/mrl-eye-dataset)
+Nguồn Dataset: [MRL Eye Dataset trên Kaggle](https://www.kaggle.com/datasets/akashshingha850/mrl-eye-dataset)
 
-## 🏗️ Model Architecture
+## Kiến Trúc Mô Hình
 
 ```
 ResNet50 (Pre-trained, Frozen)
-    ↓
+    |
+    v
 GlobalAveragePooling2D
-    ↓
+    |
+    v
 Dense(128, activation='relu')
-    ↓
+    |
+    v
 Dropout(0.3)
-    ↓
+    |
+    v
 Dense(2, activation='softmax')
 ```
 
-### Model Specifications
-- **Base Model**: ResNet50 (ImageNet pre-trained, frozen)
-- **Input Shape**: (224, 224, 3)
-- **Output**: 2 classes (awake/sleepy)
-- **Total Parameters**: ~25M (only ~260K trainable)
-- **Optimizer**: Adam
-- **Loss Function**: Binary Cross-Entropy
+### Thông Số Mô Hình
+- Base Model: ResNet50 (ImageNet pre-trained, đóng băng)
+- Hình dạng Đầu Vào: (224, 224, 3)
+- Đầu Ra: 2 lớp (tỉnh táo/ngủ gật)
+- Tổng Số Tham Số: ~25M (chỉ ~260K có thể huấn luyện)
+- Bộ Tối Ưu Hóa: Adam
+- Hàm Mất Mát: Binary Cross-Entropy
 
-## 🚀 Getting Started
+## Bắt Đầu
 
-### Prerequisites
+### Yêu Cầu Trước Tiên
 - Python 3.7+
 - TensorFlow 2.x
-- Google Colab (recommended) or local GPU environment
-- Kaggle API credentials
+- Google Colab (khuyến nghị) hoặc môi trường GPU cục bộ
+- Thông tin đăng nhập Kaggle API
 
-### Installation & Setup
+### Cài Đặt & Thiết Lập
 
-1. **Clone the repository**:
+1. Clone repository:
 ```bash
 git clone https://github.com/yourusername/eye-drowsiness-detection.git
 cd eye-drowsiness-detection
 ```
 
-2. **Install dependencies**:
+2. Cài đặt phụ thuộc:
 ```bash
 pip install tensorflow matplotlib kagglehub
 ```
 
-3. **Run in Google Colab**:
-   - Upload `Drowsiness.ipynb` to Google Colab
-   - Enable GPU: Runtime → Change runtime type → Hardware accelerator → GPU
-   - Run all cells
+3. Chạy trong Google Colab:
+   - Upload Drowsiness.ipynb vào Google Colab
+   - Bật GPU: Runtime → Change runtime type → Hardware accelerator → GPU
+   - Chạy tất cả cell
 
-### Usage
+### Cách Sử Dụng
 
-1. **Download Dataset**:
+1. Download Dataset:
 ```python
 import kagglehub
 path = kagglehub.dataset_download("akashshingha850/mrl-eye-dataset")
 ```
 
-2. **Train the Model**:
+2. Huấn Luyện Mô Hình:
 ```python
-# Configure paths
+# Cấu hình đường dẫn
 train_folder_path = '/path/to/train'
 val_folder_path = '/path/to/val'
 
-# Train model (5 epochs)
+# Huấn luyện mô hình (5 epochs)
 history = model.fit(train_ds, validation_data=val_ds, epochs=5)
 ```
 
-3. **Save the Model**:
+3. Lưu Mô Hình:
 ```python
 model.save('/content/saved_model/resnet.keras')
 ```
 
-4. **Load and Use for Prediction**:
+4. Tải và Sử Dụng Để Dự Đoán:
 ```python
 import tensorflow as tf
 loaded_model = tf.keras.models.load_model('/path/to/resnet.keras')
 prediction = loaded_model.predict(new_image)
 ```
-## 🔬 Training Details
+## Chi Tiết Huấn Luyện
 
-### Hyperparameters
-- **Image Size**: 224×224 pixels
-- **Batch Size**: 16
-- **Epochs**: 5
-- **Learning Rate**: Adam default (0.001)
-- **Validation Split**: 20%
-- **Data Augmentation**: None (can be added for improvement)
+### Siêu Tham Số
+- Kích Thước Ảnh: 224x224 pixels
+- Kích Thước Batch: 16
+- Epochs: 5
+- Tỷ Lệ Học: Adam mặc định (0.001)
+- Chia Xác Thực: 20%
+- Tăng Cường Dữ Liệu: Không (có thể thêm để cải thiện)
 
-### Training Results
+### Kết Quả Huấn Luyện
 ```
 Epoch 1/5: val_accuracy: 0.9753
 Epoch 2/5: val_accuracy: 0.9756  
@@ -125,45 +129,45 @@ Epoch 3/5: val_accuracy: 0.9761
 Epoch 4/5: val_accuracy: 0.9806
 Epoch 5/5: val_accuracy: 0.9850
 ```
-## 🔧 Customization & Improvements
+## Tùy Chỉnh & Cải Tiến
 
-### Potential Enhancements
-- **Data Augmentation**: Add rotation, brightness, contrast adjustments
-- **Fine-tuning**: Unfreeze top layers of ResNet50 for better accuracy
-- **Real-time Processing**: Optimize for webcam/camera input
-- **Multi-class**: Extend to detect different levels of drowsiness
-- **Ensemble Methods**: Combine multiple models for better performance
+### Những Cải Tiến Tiềm Năng
+- Tăng Cường Dữ Liệu: Thêm xoay vòng, điều chỉnh độ sáng, độ tương phản
+- Fine-tuning: Mở khóa các lớp trên cùng của ResNet50 để độ chính xác tốt hơn
+- Xử Lý Thời Gian Thực: Tối ưu hóa để nhập camera/webcam
+- Đa lớp: Mở rộng để phát hiện các mức độ ngủ gật khác nhau
+- Phương Pháp Kết Hợp: Kết hợp các mô hình để hiệu suất tốt hơn
 
-### Fine-tuning Example
+### Ví Dụ Fine-tuning
 ```python
-# Unfreeze top layers for fine-tuning
+# Mở khóa các lớp trên cùng để fine-tuning
 base_model.trainable = True
 for layer in base_model.layers[:-10]:
     layer.trainable = False
 
-# Use lower learning rate
+# Sử dụng tỷ lệ học thấp hơn
 model.compile(optimizer=tf.keras.optimizers.Adam(1e-5),
               loss='categorical_crossentropy',
               metrics=['accuracy'])
 ```
 
-## 📈 Performance Analysis
+## Phân Tích Hiệu Suất
 
-The model shows excellent performance with:
-- **No Overfitting**: Validation accuracy consistently higher than training
-- **Quick Convergence**: Reaches high accuracy within 5 epochs
-- **Stable Training**: Consistent improvement across epochs
+Mô hình cho thấy hiệu suất xuất sắc với:
+- Không Overfitting: Độ chính xác xác thực liên tục cao hơn huấn luyện
+- Hội Tụ Nhanh: Đạt độ chính xác cao trong 5 epochs
+- Huấn Luyện Ổn Định: Cải tiến nhất quán qua các epochs
 
-## 🤝 Contributing
+## Đóng Góp
 
-Contributions are welcome! Please feel free to:
-- Report bugs or issues
-- Suggest new features or improvements
-- Submit pull requests
-- Share your results and modifications
+Đóng góp được hoan ngênh! Vui lòng:
+- Báo cáo lỗi hoặc vấn đề
+- Đề xuất các tính năng hoặc cải tiến mới
+- Gửi pull request
+- Chia sẻ kết quả và sửa đổi của bạn
 
-## 🙏 Acknowledgments
+## Lời Cảm Ơn
 
-- **Dataset**: MRL Eye Dataset by akashshingha850 on Kaggle
-- **Base Model**: ResNet50 from TensorFlow/Keras
-- **Platform**: Google Colab for providing free GPU resources
+- Dataset: MRL Eye Dataset bởi akashshingha850 trên Kaggle
+- Base Model: ResNet50 từ TensorFlow/Keras
+- Platform: Google Colab vì cung cấp tài nguyên GPU miễn phí

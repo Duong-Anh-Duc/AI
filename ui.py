@@ -27,22 +27,22 @@ def lane():
 # GUI setup
 root = tk.Tk()
 root.geometry('300x550')
-root.title('Drowsiness Detection System')
+root.title('Hệ thống giám sát tập trung học sinh')
 
 style = Style()
 style.configure('TButton', font=('calibri', 16, 'bold'), borderwidth='2', padding=10)
 
 # Buttons
-btn1 = Button(root, text='Face Detection', command=face)
+btn1 = Button(root, text='Phát hiện khuôn mặt', command=face)
 btn1.pack(pady=40)
 
-btn2 = Button(root, text='Blink Detection', command=blink)
+btn2 = Button(root, text='Phát hiện ngủ gật', command=blink)
 btn2.pack(pady=20)
 
 btn4 = Button(root, text='Lane Detection', command=lane)
 btn4.pack(pady=30)
 
-btn3 = Button(root, text='Quit', command=root.destroy)
+btn3 = Button(root, text='Thoát', command=root.destroy)
 btn3.pack(pady=30)
 
 root.mainloop()

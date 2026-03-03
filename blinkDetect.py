@@ -315,7 +315,7 @@ while(validFrames < dummyFrames):
         validFrames -= 1
         cv2.putText(frame, "Unable to detect face, Please check proper lighting", (10, 30), cv2.FONT_HERSHEY_COMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
         cv2.putText(frame, "or decrease FACE_DOWNSAMPLE_RATIO", (10, 50), cv2.FONT_HERSHEY_COMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
-        cv2.imshow("Blink Detection Demo", frame)
+        cv2.imshow("Phát hiện ngủ gật học sinh", frame)
         if cv2.waitKey(1) & 0xFF == 27:
             break
 
@@ -354,7 +354,7 @@ if __name__ == "__main__":
                 validFrames -= 1
                 cv2.putText(frame, "Unable to detect face, Please check proper lighting", (10, 30), cv2.FONT_HERSHEY_COMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
                 cv2.putText(frame, "or decrease FACE_DOWNSAMPLE_RATIO", (10, 50), cv2.FONT_HERSHEY_COMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
-                cv2.imshow("Blink Detection Demo", frame)
+                cv2.imshow("Phát hiện ngủ gật học sinh", frame)
                 if cv2.waitKey(1) & 0xFF == 27:
                     break
                 continue
@@ -369,7 +369,7 @@ if __name__ == "__main__":
                 cv2.circle(frame, (landmarks[rightEyeIndex[i]][0], landmarks[rightEyeIndex[i]][1]), 1, (0, 0, 255), -1, lineType=cv2.LINE_AA)
 
             if drowsy:
-                cv2.putText(frame, "! ! ! DROWSINESS ALERT ! ! !", (70, 50), cv2.FONT_HERSHEY_COMPLEX, 1, (0, 0, 255), 2, cv2.LINE_AA)
+                cv2.putText(frame, "! ! ! CẢNH BÁO NGỦ GẬT ! ! !", (70, 50), cv2.FONT_HERSHEY_COMPLEX, 1, (0, 0, 255), 2, cv2.LINE_AA)
                 if not ALARM_ON:
                     ALARM_ON = True
                     threadStatusQ.put(not ALARM_ON)
@@ -383,7 +383,7 @@ if __name__ == "__main__":
                 ALARM_ON = False
 
 
-            cv2.imshow("Blink Detection", frame)
+            cv2.imshow("Phát hiện ngủ gật học sinh", frame)
             vid_writer.write(frame)
 
             k = cv2.waitKey(1) 

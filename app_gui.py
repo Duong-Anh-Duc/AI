@@ -1,11 +1,11 @@
 """
 =============================================================================
-CAM – Classroom Attention Monitor  |  Giao diện giám sát học sinh
+Hệ thống giám sát tập trung học sinh  |  Giao diện giám sát
 =============================================================================
 Tích hợp camera + BehaviorDetector vào 1 cửa sổ Tkinter duy nhất.
-  • Video preview realtime (trái)
-  • Dashboard cảnh báo + metrics (phải)
-  • Điều khiển: Start / Stop / YOLO on-off / Screenshot / Ghi video
+  * Video preview realtime (trái)
+  * Dashboard cảnh báo + metrics (phải)
+  * Điều khiển: Start / Stop / YOLO on-off / Screenshot / Ghi video
 
 Chạy:
     python app_gui.py
@@ -22,7 +22,7 @@ import os
 import sys
 import threading
 from datetime import datetime, timedelta
-from collections import Counter
+from collections import Counter, deque
 
 # ── Import BehaviorDetector ───────────────────────────────────────────────────
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -31,6 +31,21 @@ from behavior_detector import (
     YOLO_AVAILABLE, DLIB_AVAILABLE, AUDIO_LIB,
     SEVERITY_LOW, SEVERITY_MEDIUM, SEVERITY_HIGH, SEVERITY_CRITICAL,
 )
+
+# Nhãn tiếng Việt cho dashboard
+VN_LABELS = {
+    "DROWSY"      : "Ngủ gật",
+    "MICROSLEEP"  : "Ngủ sâu",
+    "YAWNING"     : "Ngáp",
+    "HEAD_DOWN"   : "Cúi đầu",
+    "HEAD_TURN"   : "Quay đầu",
+    "PHONE_USE"   : "Điện thoại",
+    "DISTRACTED"  : "Mất tập trung",
+    "NO_FACE"     : "Không thấy mặt",
+    "MULTI_PERSON": "Nhiều người",
+    "FATIGUE_HIGH": "Mệt mỏi nghiêm trọng",
+    "NORMAL"      : "Bình thường",
+}
 
 
 # =============================================================================
@@ -68,9 +83,9 @@ DARK = {
 # MAIN APPLICATION
 # =============================================================================
 class CAMApp:
-    """Classroom Attention Monitor – Tkinter GUI tích hợp camera"""
+    """Hệ thống giám sát tập trung học sinh – Tkinter GUI tích hợp camera"""
 
-    WINDOW_TITLE = "🎓 CAM – Classroom Attention Monitor"
+    WINDOW_TITLE = "Hệ thống giám sát tập trung học sinh"
     VIDEO_W = 720          # chiều rộng video preview
     VIDEO_H = 480          # chiều cao
     FPS_TARGET = 25
@@ -91,11 +106,13 @@ class CAMApp:
         self.theme         = LIGHT
         self.frame_count   = 0
         self.fps           = 0.0
+        self._fps_hist     = deque(maxlen=30)  # rolling FPS
         self._fps_t        = time.time()
         self.alert_log: list[AlertEvent] = []
         self._recording    = False
         self._vid_writer   = None
         self._session_start = None
+        self._status_clear_time = 0.0
 
         # ── Build UI ──────────────────────────────────────────────────────
         self._build_toolbar()
@@ -114,7 +131,7 @@ class CAMApp:
         self.toolbar = tk.Frame(self.root, height=44)
         self.toolbar.pack(side=tk.TOP, fill=tk.X)
 
-        self.btn_start = tk.Button(self.toolbar, text="▶  Bắt đầu giám sát",
+        self.btn_start = tk.Button(self.toolbar, text="Bắt đầu giám sát",
                                    command=self._toggle_run, width=22,
                                    font=("Helvetica", 12, "bold"))
         self.btn_start.pack(side=tk.LEFT, padx=8, pady=6)
@@ -129,20 +146,25 @@ class CAMApp:
                                      font=("Helvetica", 10))
         self.chk_lm.pack(side=tk.LEFT, padx=6)
 
-        self.btn_screenshot = tk.Button(self.toolbar, text="📷 Screenshot",
+        self.btn_screenshot = tk.Button(self.toolbar, text="Chụp màn hình",
                                         command=self._screenshot,
                                         font=("Helvetica", 10))
         self.btn_screenshot.pack(side=tk.LEFT, padx=6)
 
-        self.btn_record = tk.Button(self.toolbar, text="⏺ Ghi video",
+        self.btn_record = tk.Button(self.toolbar, text="Ghi video",
                                      command=self._toggle_record,
                                      font=("Helvetica", 10))
         self.btn_record.pack(side=tk.LEFT, padx=6)
 
-        self.btn_theme = tk.Button(self.toolbar, text="🌙",
-                                   command=self._toggle_theme, width=3,
+        self.btn_theme = tk.Button(self.toolbar, text="Theme",
+                                   command=self._toggle_theme, width=5,
                                    font=("Helvetica", 12))
         self.btn_theme.pack(side=tk.RIGHT, padx=8, pady=6)
+
+        self.btn_quit_toolbar = tk.Button(self.toolbar, text="Thoát",
+                                          command=self._on_quit,
+                                          font=("Helvetica", 11, "bold"))
+        self.btn_quit_toolbar.pack(side=tk.RIGHT, padx=4, pady=6)
 
     def _build_body(self):
         """Nội dung chính: video + dashboard"""
@@ -162,7 +184,7 @@ class CAMApp:
 
         # --- Info header ---
         self.lbl_info_title = tk.Label(self.dash_frame,
-            text="📊  Dashboard", font=("Helvetica", 14, "bold"),
+            text="Dashboard", font=("Helvetica", 14, "bold"),
             anchor="w")
         self.lbl_info_title.pack(fill=tk.X, padx=10, pady=(8, 2))
 
@@ -171,7 +193,7 @@ class CAMApp:
         self.cards_frame.pack(fill=tk.X, padx=10, pady=4)
 
         self.lbl_status = tk.Label(self.cards_frame,
-            text="⏸  Chưa bắt đầu", font=("Helvetica", 12, "bold"),
+            text="Chưa bắt đầu", font=("Helvetica", 12, "bold"),
             anchor="w")
         self.lbl_status.pack(fill=tk.X, pady=2)
 
@@ -196,7 +218,7 @@ class CAMApp:
 
         # --- Student metrics ---
         self.lbl_metrics_title = tk.Label(self.dash_frame,
-            text="👤  Chi tiết học sinh", font=("Helvetica", 12, "bold"),
+            text="Chi tiết học sinh", font=("Helvetica", 12, "bold"),
             anchor="w")
         self.lbl_metrics_title.pack(fill=tk.X, padx=10, pady=2)
 
@@ -209,7 +231,7 @@ class CAMApp:
 
         # --- Alert log ---
         self.lbl_alert_title = tk.Label(self.dash_frame,
-            text="⚠  Cảnh báo gần đây", font=("Helvetica", 12, "bold"),
+            text="Cảnh báo gần đây", font=("Helvetica", 12, "bold"),
             anchor="w")
         self.lbl_alert_title.pack(fill=tk.X, padx=10, pady=2)
 
@@ -221,12 +243,12 @@ class CAMApp:
         btn_frame = tk.Frame(self.dash_frame)
         btn_frame.pack(fill=tk.X, padx=10, pady=4)
 
-        self.btn_clear_log = tk.Button(btn_frame, text="🗑 Xóa log",
+        self.btn_clear_log = tk.Button(btn_frame, text="Xóa log",
                                        command=self._clear_log,
                                        font=("Helvetica", 10))
         self.btn_clear_log.pack(side=tk.LEFT, padx=2)
 
-        self.btn_reset = tk.Button(btn_frame, text="🔄 Reset",
+        self.btn_reset = tk.Button(btn_frame, text="Reset",
                                    command=self._reset_states,
                                    font=("Helvetica", 10))
         self.btn_reset.pack(side=tk.LEFT, padx=2)
@@ -234,7 +256,7 @@ class CAMApp:
     def _build_statusbar(self):
         """Thanh trạng thái dưới cùng"""
         self.statusbar = tk.Label(self.root,
-            text="CAM – Classroom Attention Monitor  |  Nhấn 'Bắt đầu giám sát' để chạy",
+            text="Hệ thống giám sát tập trung học sinh  |  Nhấn 'Bắt đầu giám sát' để chạy",
             anchor="w", font=("Helvetica", 10), padx=8, pady=3)
         self.statusbar.pack(side=tk.BOTTOM, fill=tk.X)
 
@@ -258,7 +280,8 @@ class CAMApp:
         # Toolbar buttons
         btn_bg = panel
         for w in (self.btn_start, self.btn_screenshot, self.btn_record,
-                  self.btn_theme, self.btn_clear_log, self.btn_reset):
+                  self.btn_theme, self.btn_quit_toolbar,
+                  self.btn_clear_log, self.btn_reset):
             w.configure(bg=btn_bg, fg=fg, activebackground=t["accent"],
                         activeforeground="#fff", highlightthickness=0,
                         bd=1, relief="flat")
@@ -282,7 +305,7 @@ class CAMApp:
     def _toggle_theme(self):
         self.dark_mode = not self.dark_mode
         self.theme = DARK if self.dark_mode else LIGHT
-        self.btn_theme.configure(text="☀️" if self.dark_mode else "🌙")
+        self.btn_theme.configure(text="Light" if self.dark_mode else "Dark")
         self._apply_theme()
 
     # =====================================================================
@@ -317,8 +340,8 @@ class CAMApp:
         self.running = True
         self._session_start = datetime.now()
         self.frame_count = 0
-        self.btn_start.configure(text="⏹  Dừng giám sát")
-        self.lbl_status.configure(text="▶  Đang giám sát...",
+        self.btn_start.configure(text="Dừng giám sát")
+        self.lbl_status.configure(text="Đang giám sát...",
                                   fg=self.theme["ok"])
         self.statusbar.configure(text="Đang phân tích hành vi học sinh...")
 
@@ -334,10 +357,10 @@ class CAMApp:
             self._vid_writer.release()
             self._vid_writer = None
             self._recording = False
-            self.btn_record.configure(text="⏺ Ghi video")
+            self.btn_record.configure(text="Ghi video")
 
-        self.btn_start.configure(text="▶  Bắt đầu giám sát")
-        self.lbl_status.configure(text="⏸  Đã dừng",
+        self.btn_start.configure(text="Bắt đầu giám sát")
+        self.lbl_status.configure(text="Đã dừng",
                                   fg=self.theme["muted"])
         self.statusbar.configure(text="Đã dừng. Nhấn 'Bắt đầu giám sát' để chạy lại.")
         self._show_placeholder()
@@ -355,20 +378,24 @@ class CAMApp:
             self.root.after(30, self._update_frame)
             return
 
-        t0 = time.time()
-
         # Update detector settings dynamically
         self.detector.show_landmarks = self.show_lm.get()
 
         # Process
         result = self.detector.process_frame(frame)
-        processed = result['frame']
-        alerts    = result['alerts']
+        processed       = result['frame']
+        log_alerts      = result['alerts']           # đã cooldown – cho log
+        display_alerts  = result.get('display_alerts', log_alerts)  # realtime – cho banner
 
-        # FPS
+        # Rolling FPS (mượt hơn so với instant FPS)
         self.frame_count += 1
-        elapsed = time.time() - t0
-        self.fps = 1.0 / max(elapsed, 1e-6)
+        now_t = time.time()
+        dt = now_t - self._fps_t
+        self._fps_t = now_t
+        self._fps_hist.append(dt)
+        if self._fps_hist:
+            avg_dt = sum(self._fps_hist) / len(self._fps_hist)
+            self.fps = 1.0 / max(avg_dt, 1e-6)
 
         # Record
         if self._recording and self._vid_writer:
@@ -377,7 +404,6 @@ class CAMApp:
         # Convert BGR→RGB→PIL→Tk
         rgb = cv2.cvtColor(processed, cv2.COLOR_BGR2RGB)
         pil = Image.fromarray(rgb)
-        # Resize adaptively
         cw = self.video_frame.winfo_width()
         ch = self.video_frame.winfo_height()
         if cw > 10 and ch > 10:
@@ -386,16 +412,16 @@ class CAMApp:
         self.canvas.imgtk = imgtk
         self.canvas.configure(image=imgtk)
 
-        # Update dashboard
-        self._update_dashboard(result, alerts)
+        # Dashboard dùng display_alerts (realtime, không cooldown)
+        self._update_dashboard(result, display_alerts)
 
-        # Alerts to log
-        for a in alerts:
+        # Log dùng log_alerts (đã cooldown)
+        for a in log_alerts:
             self.alert_log.append(a)
             self._add_alert_to_list(a)
 
         # Schedule next
-        delay = max(1, int(1000 / self.FPS_TARGET - elapsed * 1000))
+        delay = max(1, int(1000 / self.FPS_TARGET - dt * 1000))
         self.root.after(delay, self._update_frame)
 
     @staticmethod
@@ -410,10 +436,10 @@ class CAMApp:
         placeholder = np.zeros((self.VIDEO_H, self.VIDEO_W, 3), dtype=np.uint8)
         placeholder[:] = (30, 30, 46)
         # Text
-        cv2.putText(placeholder, "Classroom Attention Monitor",
+        cv2.putText(placeholder, "Hệ thống giám sát tập trung học sinh",
                     (80, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
                     (200, 200, 200), 2, cv2.LINE_AA)
-        cv2.putText(placeholder, "Nhan 'Bat dau giam sat' de chay camera",
+        cv2.putText(placeholder, "Nhấn 'Bắt đầu giám sát' để chạy camera",
                     (100, 260), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                     (120, 120, 120), 1, cv2.LINE_AA)
 
@@ -455,20 +481,30 @@ class CAMApp:
             severity_order = {SEVERITY_LOW: 0, SEVERITY_MEDIUM: 1,
                               SEVERITY_HIGH: 2, SEVERITY_CRITICAL: 3}
             worst = max(alerts, key=lambda a: severity_order.get(a.severity, 0))
+            vn = VN_LABELS.get(worst.behavior_type, worst.behavior_type)
+            pid_str = f"HS #{worst.person_id + 1}" if worst.person_id >= 0 else ""
             if worst.severity == SEVERITY_CRITICAL:
-                self.lbl_status.configure(text=f"🚨  {worst.behavior_type}",
-                                          fg=t["critical"])
+                self.lbl_status.configure(
+                    text=f"NGUY HIỂM  {pid_str} {vn}",
+                    fg=t["critical"])
             elif worst.severity == SEVERITY_HIGH:
-                self.lbl_status.configure(text=f"⚠  {worst.behavior_type}",
-                                          fg=t["danger"])
+                self.lbl_status.configure(
+                    text=f"CẢNH BÁO  {pid_str} {vn}",
+                    fg=t["danger"])
             elif worst.severity == SEVERITY_MEDIUM:
-                self.lbl_status.configure(text=f"⚡  {worst.behavior_type}",
-                                          fg=t["warn"])
+                self.lbl_status.configure(
+                    text=f"CHÚ Ý  {pid_str} {vn}",
+                    fg=t["warn"])
             else:
-                self.lbl_status.configure(text="▶  Đang giám sát...",
+                self.lbl_status.configure(text="Đang giám sát...",
                                           fg=t["ok"])
+            # Giữ trạng thái hiển thị 12 giây sau cảnh báo cuối
+            self._status_clear_time = time.time() + 12.0
+        elif time.time() < self._status_clear_time:
+            # Vẫn trong thời gian giữ trạng thái – không reset
+            pass
         else:
-            self.lbl_status.configure(text="✅  Bình thường",
+            self.lbl_status.configure(text="Bình thường",
                                       fg=t["ok"])
 
         # Student metrics
@@ -480,12 +516,14 @@ class CAMApp:
             return
         lines = []
         for pid, st in self.detector.behavior.states.items():
-            status = "👁 " if st.face_visible else "❌"
+            if not st.face_visible and (time.time() - st.last_face_seen > 10):
+                continue
+            status = "[V] " if st.face_visible else "[X]"
             lines.append(f"{status} Học sinh #{pid + 1}")
-            lines.append(f"   EAR: {st.last_ear:.3f}  "
-                         f"MAR: {st.last_mar:.3f}")
-            lines.append(f"   Pitch: {st.pitch:.0f}° "
-                         f"Yaw: {st.yaw:.0f}°")
+            lines.append(f"   EAR: {st.smooth_ear:.3f}  "
+                         f"MAR: {st.smooth_mar:.3f}")
+            lines.append(f"   Pitch: {st.smooth_pitch:.0f}° "
+                         f"Yaw: {st.smooth_yaw:.0f}°")
             lines.append(f"   Blinks: {st.total_blinks}  "
                          f"Yawns: {st.yawn_count}")
             lines.append("")
@@ -499,11 +537,13 @@ class CAMApp:
         self.metrics_text.configure(state=tk.DISABLED)
 
     def _add_alert_to_list(self, alert: AlertEvent):
-        """Thêm alert vào listbox"""
+        """Thêm alert vào listbox với nhãn tiếng Việt + tên học sinh"""
         t = alert.timestamp.strftime("%H:%M:%S")
-        prefix = {"LOW": "🟢", "MEDIUM": "🟡",
-                  "HIGH": "🟠", "CRITICAL": "🔴"}.get(alert.severity, "⚪")
-        text = f"{prefix} [{t}] HS#{alert.person_id + 1} — {alert.behavior_type}: {alert.message}"
+        prefix = {"LOW": "[OK]", "MEDIUM": "[!!]",
+                  "HIGH": "[!!]", "CRITICAL": "[XX]"}.get(alert.severity, "[--]")
+        vn = VN_LABELS.get(alert.behavior_type, alert.behavior_type)
+        pid_str = f"Học sinh #{alert.person_id + 1}" if alert.person_id >= 0 else ""
+        text = f"{prefix} [{t}] {pid_str} - {vn}: {alert.message}"
         self.alert_listbox.insert(0, text)
         # Giới hạn 200 dòng
         while self.alert_listbox.size() > 200:
@@ -534,7 +574,7 @@ class CAMApp:
                 self._vid_writer.release()
                 self._vid_writer = None
             self._recording = False
-            self.btn_record.configure(text="⏺ Ghi video")
+            self.btn_record.configure(text="Ghi video")
             self.statusbar.configure(text="Đã dừng ghi video.")
         else:
             # Start recording
@@ -545,7 +585,7 @@ class CAMApp:
             fourcc = cv2.VideoWriter_fourcc(*'MJPG')
             self._vid_writer = cv2.VideoWriter(fname, fourcc, 15, (w, h))
             self._recording = True
-            self.btn_record.configure(text="⏹ Dừng ghi")
+            self.btn_record.configure(text="Dừng ghi")
             self.statusbar.configure(text=f"Đang ghi video: {fname}")
 
     def _clear_log(self):
@@ -557,6 +597,11 @@ class CAMApp:
             self.detector.behavior.states.clear()
             self.detector._last_alert_time.clear()
             self.detector.all_alerts.clear()
+            # Reset face tracker để gán lại person-id từ đầu
+            from behavior_detector import FaceTracker
+            self.detector.tracker = FaceTracker()
+        self._fps_hist.clear()
+        self._status_clear_time = 0.0
         self._clear_log()
         self.statusbar.configure(text="Đã reset trạng thái.")
 

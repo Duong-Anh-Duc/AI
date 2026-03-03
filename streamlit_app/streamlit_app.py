@@ -83,7 +83,7 @@ class DrowsinessDetector(VideoTransformerBase):
 
                 if self.frame_count >= CONSEC_FRAMES:
                     self.drowsy = True
-                    cv2.putText(img, "DROWSY!", (30, 60),
+                    cv2.putText(img, "NGỦ GẬT!", (30, 60),
                                 cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 4)
                     # Play alarm in separate thread
                     if alarm_thread is None or not alarm_thread.is_alive():
@@ -97,9 +97,9 @@ class DrowsinessDetector(VideoTransformerBase):
 
 # Streamlit app
 st.set_page_config(
-    page_title="Driver Drowsiness Detection", 
+    page_title="Hệ thống giám sát tập trung học sinh", 
     layout="centered",
-    page_icon="🚗",
+    page_icon="",
     initial_sidebar_state="collapsed"
 )
 
@@ -168,11 +168,11 @@ window.addEventListener('beforeinstallprompt', (e) => {
 
 st.markdown(pwa_html, unsafe_allow_html=True)
 
-st.title("🚗 Driver Drowsiness Detection")
-st.markdown("Detects eye closure and triggers an audio alert if drowsiness is detected.")
+st.title("Hệ thống giám sát tập trung học sinh")
+st.markdown("Phát hiện ngủ gật và mất tập trung của học sinh bằng thị giác máy tính.")
 
 # PWA Installation Instructions
-with st.expander("📱 Install as Mobile App", expanded=False):
+with st.expander("Cài đặt ứng dụng trên điện thoại", expanded=False):
     st.markdown("""
     **Install this app on your device for the best experience:**
     

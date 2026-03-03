@@ -1,9 +1,8 @@
 # ====================================================================
-# DRIVER DROWSINESS DETECTION SYSTEM - REQUIREMENTS
+# STUDENT FOCUS MONITORING SYSTEM - REQUIREMENTS
 # ====================================================================
 # This file contains all the Python dependencies required to run the
-# driver drowsiness detection system. Each package is carefully versioned
-# to ensure compatibility and stable performance.
+# student focus monitoring system (drowsiness + distraction detection).
 #
 # INSTALLATION INSTRUCTIONS:
 # 1. Create a virtual environment (recommended):

@@ -1,25 +1,24 @@
 """
 =============================================================================
-BEHAVIOR DETECTOR - Driver Monitoring System
+BEHAVIOR DETECTOR – Hệ thống giám sát tập trung học sinh (v2 – Optimised)
 =============================================================================
-Phát hiện các hành vi ngủ gật và mất tập trung của người lái xe bằng cách
-tích hợp nhiều thư viện:
-  - YOLOv8 (ultralytics): Phát hiện nhiều người + điện thoại + vật thể
-  - MediaPipe FaceMesh: Head pose estimation (góc đầu)
-  - Dlib + EAR: Phát hiện nhắm mắt, nhấp nháy mắt
-  - MAR (Mouth Aspect Ratio): Phát hiện ngáp
-  - OpenCV: Xử lý ảnh, hiển thị
+Phát hiện hành vi ngủ gật & mất tập trung bằng:
+  • YOLOv8 (ultralytics)  : phát hiện người + điện thoại
+  • Dlib 68-landmark      : EAR, MAR, Head Pose
+  • MediaPipe FaceMesh    : fallback khi Dlib tắt
+  • OpenCV                : xử lý ảnh, overlay
 
 Hành vi phát hiện:
-  1. DROWSY      - EAR thấp, mắt nhắm quá lâu
-  2. MICROSLEEP  - Mắt nhắm liên tục > 1.5s
-  3. YAWNING     - Miệng mở rộng (MAR)
-  4. HEAD_DOWN   - Cúi đầu (pitch angle)
-  5. HEAD_TURN   - Quay đầu sang ngang (yaw angle)
-  6. PHONE_USE   - Dùng điện thoại (YOLO)
-  7. DISTRACTED  - Mắt không nhìn thẳng (gaze)
-  8. MULTI_PERSON- Nhiều người trong khung hình (YOLO)
-  9. NO_FACE     - Không tìm thấy khuôn mặt (rời camera)
+  1. DROWSY       – EAR thấp kéo dài
+  2. MICROSLEEP   – Mắt nhắm liên tục > ngưỡng cao
+  3. YAWNING      – Miệng mở rộng (MAR)
+  4. HEAD_DOWN    – Cúi đầu (pitch)
+  5. HEAD_TURN    – Quay đầu ngang (yaw)
+  6. PHONE_USE    – Phone gần person (IoU overlap)
+  7. DISTRACTED   – Gaze off-center
+  8. MULTI_PERSON – Nhiều người trong khung hình
+  9. NO_FACE      – Không thấy mặt > N giây
+  10.FATIGUE_HIGH – Combo ngáp + mắt nhắm
 =============================================================================
 """
 
@@ -33,6 +32,63 @@ from threading import Thread
 from datetime import datetime
 from collections import deque
 import queue
+
+# ─── PIL cho vẽ text Unicode (tiếng Việt có dấu) ────────────────────────────
+from PIL import Image, ImageDraw, ImageFont
+
+
+def _find_font(size=18):
+    """Tìm font hỗ trợ tiếng Việt trên hệ thống."""
+    font_paths = [
+        # macOS
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/SFNSText.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        # Linux
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+        # Windows
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
+    ]
+    for fp in font_paths:
+        if os.path.exists(fp):
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+_FONT_CACHE: dict[int, ImageFont.FreeTypeFont] = {}
+
+
+def _get_font(size=18):
+    if size not in _FONT_CACHE:
+        _FONT_CACHE[size] = _find_font(size)
+    return _FONT_CACHE[size]
+
+
+def put_vn_text(frame, text, pos, font_size=18, color=(255, 255, 255),
+                bg_color=None):
+    """Vẽ text Unicode (tiếng Việt) lên frame OpenCV bằng PIL."""
+    pil_img = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+    draw = ImageDraw.Draw(pil_img)
+    font = _get_font(font_size)
+    if bg_color:
+        bbox = draw.textbbox(pos, text, font=font)
+        pad = 3
+        draw.rectangle(
+            [bbox[0] - pad, bbox[1] - pad, bbox[2] + pad, bbox[3] + pad],
+            fill=bg_color)
+    draw.text(pos, text, font=font, fill=color)
+    result = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    np.copyto(frame, result)
+
 
 # ─── Scipy ───────────────────────────────────────────────────────────────────
 from scipy.spatial import distance as dist
@@ -55,31 +111,25 @@ try:
     DLIB_AVAILABLE = True
 except ImportError:
     DLIB_AVAILABLE = False
-    print("[WARN] dlib không khả dụng - tắt EAR detection")
+    print("[WARN] dlib không khả dụng – tắt EAR detection")
 
 # ─── MediaPipe ────────────────────────────────────────────────────────────────
 try:
-    # MediaPipe 0.10+ uses Tasks API — try legacy solutions first
     import mediapipe as mp
     if hasattr(mp, 'solutions'):
-        mp_face_mesh   = mp.solutions.face_mesh
-        mp_drawing     = mp.solutions.drawing_utils
-        MP_AVAILABLE   = True
+        mp_face_mesh = mp.solutions.face_mesh
+        mp_drawing   = mp.solutions.drawing_utils
+        MP_AVAILABLE = True
     else:
-        # Try explicit import path for new versions
-        try:
-            from mediapipe.tasks import python as _mp_tasks  # noqa: F401
-            MP_AVAILABLE = False  # Tasks API needs separate download, skip for now
-            print("[WARN] mediapipe Tasks API detected - FaceMesh không dùng Tasks API")
-        except Exception:
-            MP_AVAILABLE = False
+        MP_AVAILABLE = False
         mp_face_mesh = None
         mp_drawing   = None
+        print("[WARN] mediapipe Tasks API detected – FaceMesh không dùng Tasks API")
 except ImportError:
     MP_AVAILABLE = False
     mp_face_mesh = None
     mp_drawing   = None
-    print("[WARN] mediapipe không khả dụng - dùng Dlib cho facial analysis")
+    print("[WARN] mediapipe không khả dụng – dùng Dlib cho facial analysis")
 
 # ─── YOLO (ultralytics) ───────────────────────────────────────────────────────
 try:
@@ -87,69 +137,104 @@ try:
     YOLO_AVAILABLE = True
 except ImportError:
     YOLO_AVAILABLE = False
-    print("[WARN] ultralytics (YOLOv8) không khả dụng - tắt object detection")
+    print("[WARN] ultralytics (YOLOv8) không khả dụng – tắt object detection")
 
 
 # =============================================================================
-# CONSTANTS
+# CONSTANTS  (v3 – cải tiến toàn diện)
 # =============================================================================
 
-# Ngưỡng EAR
-EAR_THRESH          = 0.25
-EAR_CONSEC_FRAMES   = 15       # số frame liên tiếp mắt nhắm = 1 lần cảnh báo
+# --- EAR ---------------------------------------------------------------
+EAR_THRESH_DEFAULT    = 0.22       # ngưỡng mặc định (dùng khi chưa calibrate)
+EAR_ADAPTIVE_RATIO    = 0.75       # ngưỡng adaptive = baseline * ratio
+EAR_CALIBRATION_SECS  = 4.0        # thời gian calibrate EAR mở mắt bình thường
+EAR_BLINK_FRAMES      = 3          # >= 3 frame liên tiếp EAR < thresh = 1 blink
 
-# Ngưỡng MAR (Mouth Aspect Ratio)
-MAR_THRESH          = 0.65     # > threshold = ngáp
-MAR_CONSEC_FRAMES   = 20
+# --- Drowsy / Microsleep: TIME-BASED (không phụ thuộc FPS) -------------
+DROWSY_TIME_SECS      = 0.8        # mắt nhắm >= 0.8s = cảnh báo ngủ gật
+MICROSLEEP_TIME_SECS  = 1.8        # mắt nhắm >= 1.8s = microsleep
 
-# Ngưỡng Head Pose (độ)
-PITCH_DOWN_THRESH   = 20       # cúi đầu
-PITCH_UP_THRESH     = -15      # ngẩng đầu
-YAW_THRESH          = 30       # quay đầu ngang
-HEAD_POSE_FRAMES    = 15       # frame liên tiếp mới cảnh báo
+# --- MAR ---------------------------------------------------------------
+MAR_THRESH            = 0.45       # hạ từ 0.55 → 0.45: nhạy hơn với ngáp nhẹ
+MAR_YAWN_MIN_SECS     = 1.5        # ngáp kéo dài ít nhất 1.5s
+MAR_YAWN_MAX_SECS     = 6.0        # ngáp tối đa 6s (lâu hơn = nói chuyện)
+MAR_TALK_VARIANCE     = 0.04       # nếu variance MAR > 0.04 trong 1s → đang nói
 
-# No-face timeout
-NO_FACE_SECONDS     = 3.0      # giây không thấy mặt = cảnh báo
+# --- Head Pose (độ) ---------------------------------------------------
+PITCH_DOWN_THRESH     = 18         # cúi đầu > 18°
+PITCH_UP_THRESH       = -20        # ngẩng đầu
+YAW_THRESH            = 25         # quay đầu ngang > 25°
+HEAD_POSE_FRAMES      = 12         # frame liên tiếp mới cảnh báo
 
-# YOLO confidence
-YOLO_CONFIDENCE     = 0.50
+# --- Gaze detection (iris-based, MediaPipe) ----------------------------
+GAZE_OFF_CENTER_THRESH = 0.28      # iris lệch khỏi center mắt > 28% = mất tập trung
+GAZE_CONSEC_SECS       = 1.5       # nhìn lệch >= 1.5s mới cảnh báo
 
-# MediaPipe landmarks cho mắt và miệng
-# Left eye: 33, 160, 158, 133, 153, 144
-# Right eye: 362, 385, 387, 263, 373, 380
-MP_LEFT_EYE     = [33, 160, 158, 133, 153, 144]
-MP_RIGHT_EYE    = [362, 385, 387, 263, 373, 380]
-# Mouth outer: 61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 308, 324, 402, 317, 14, 87, 178, 88, 95
-MP_MOUTH        = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146]
+# --- Blink rate analysis -----------------------------------------------
+BLINK_RATE_WINDOW_SECS = 60.0      # sliding window 60s
+BLINK_RATE_LOW         = 8         # < 8 blinks/phút = buồn ngủ
+BLINK_RATE_HIGH        = 28        # > 28 blinks/phút = mệt mỏi / kích thích
 
-# YOLO class IDs (COCO dataset)
-YOLO_PERSON_ID  = 0
-YOLO_PHONE_ID   = 67    # cell phone
+# --- Combo detection (sliding window) ----------------------------------
+COMBO_WINDOW_SECS      = 300.0     # 5 phút window cho combo yawn + drowsy
+COMBO_YAWN_THRESHOLD   = 2         # >= 2 lần ngáp trong window
+
+# --- Misc ---------------------------------------------------------------
+NO_FACE_SECONDS       = 3.0
+YOLO_PERSON_CONF      = 0.45       # confidence cho person detection
+YOLO_PHONE_CONF       = 0.30       # confidence thấp hơn cho phone (khó detect hơn)
+
+# --- EMA smoothing – TÁCH RIÊNG detection vs display -------------------
+EMA_ALPHA_DETECT      = 0.6        # detection: phản hồi nhanh
+EMA_ALPHA_DISPLAY     = 0.3        # display: hiển thị mượt
+
+# --- Face tracking IOU threshold + grace period -------------------------
+FACE_TRACK_IOU_MIN    = 0.25
+FACE_TRACK_GRACE_FRAMES = 8        # giữ person state thêm 8 frame sau khi mất
+
+# --- CLAHE (image preprocessing) ---------------------------------------
+CLAHE_CLIP_LIMIT      = 2.5
+CLAHE_GRID_SIZE       = (8, 8)
+
+# --- Focal length estimation -------------------------------------------
+FOCAL_LENGTH_RATIO    = 0.85       # focal ≈ width * 0.85 (webcam 65° FOV typical)
+
+# --- MediaPipe landmark indices ----------------------------------------
+MP_LEFT_EYE  = [33, 160, 158, 133, 153, 144]
+MP_RIGHT_EYE = [362, 385, 387, 263, 373, 380]
+# Outer lip
+MP_MOUTH_OUTER = [61, 185, 40, 39, 37, 0, 267, 269, 270, 409,
+                  291, 375, 321, 405, 314, 17, 84, 181, 91, 146]
+
+# YOLO class IDs (COCO)
+YOLO_PERSON_ID = 0
+YOLO_PHONE_ID  = 67
 
 # Severity levels
-SEVERITY_LOW    = "LOW"
-SEVERITY_MEDIUM = "MEDIUM"
-SEVERITY_HIGH   = "HIGH"
+SEVERITY_LOW      = "LOW"
+SEVERITY_MEDIUM   = "MEDIUM"
+SEVERITY_HIGH     = "HIGH"
 SEVERITY_CRITICAL = "CRITICAL"
 
 # Colors (BGR)
-COLOR_GREEN     = (0, 220, 50)
-COLOR_YELLOW    = (0, 200, 255)
-COLOR_ORANGE    = (0, 130, 255)
-COLOR_RED       = (0, 0, 255)
-COLOR_BLUE      = (255, 100, 0)
-COLOR_WHITE     = (255, 255, 255)
-COLOR_BLACK     = (0, 0, 0)
-COLOR_CYAN      = (255, 200, 0)
-COLOR_PURPLE    = (200, 0, 200)
+COLOR_GREEN  = (0, 220, 50)
+COLOR_YELLOW = (0, 200, 255)
+COLOR_ORANGE = (0, 130, 255)
+COLOR_RED    = (0, 0, 255)
+COLOR_BLUE   = (255, 100, 0)
+COLOR_WHITE  = (255, 255, 255)
+COLOR_BLACK  = (0, 0, 0)
+COLOR_CYAN   = (255, 200, 0)
+COLOR_PURPLE = (200, 0, 200)
 
 
 # =============================================================================
 # ALERT EVENT
 # =============================================================================
-
 class AlertEvent:
-    """Đại diện cho một sự kiện cảnh báo"""
+    __slots__ = ('behavior_type', 'severity', 'message', 'person_id',
+                 'timestamp', 'active')
+
     def __init__(self, behavior_type, severity, message, person_id=0):
         self.behavior_type = behavior_type
         self.severity      = severity
@@ -160,11 +245,11 @@ class AlertEvent:
 
     def to_dict(self):
         return {
-            "type":       self.behavior_type,
-            "severity":   self.severity,
-            "message":    self.message,
-            "person_id":  self.person_id,
-            "timestamp":  self.timestamp.isoformat(),
+            "type":      self.behavior_type,
+            "severity":  self.severity,
+            "message":   self.message,
+            "person_id": self.person_id,
+            "timestamp": self.timestamp.isoformat(),
         }
 
     def __repr__(self):
@@ -172,61 +257,141 @@ class AlertEvent:
 
 
 # =============================================================================
-# PERSON TRACKER – trạng thái riêng cho mỗi người
+# PERSON STATE  – trạng thái riêng từng học sinh
 # =============================================================================
-
 class PersonState:
-    """Theo dõi trạng thái của một người"""
+    """Theo dõi trạng thái của một học sinh (v3: adaptive, time-based)"""
+
     def __init__(self, person_id: int):
         self.person_id = person_id
 
-        # EAR
-        self.ear_counter    = 0
-        self.last_ear       = 1.0
-        self.total_blinks   = 0
-        self.drowsy_frames  = 0
+        # --- Adaptive EAR calibration -----------------------------------
+        self._ear_calibration_samples: list[float] = []
+        self._calibration_start = time.time()
+        self._calibrated        = False
+        self.ear_threshold      = EAR_THRESH_DEFAULT  # sẽ được cập nhật sau calibrate
+        self.ear_baseline       = 0.30                # EAR trung bình khi mở mắt
 
-        # MAR
-        self.mar_counter    = 0
-        self.last_mar       = 0.0
-        self.yawn_count     = 0
+        # --- EAR (time-based) -------------------------------------------
+        self.last_ear        = 0.30
+        self.smooth_ear      = 0.30    # EMA cho display
+        self.detect_ear      = 0.30    # EMA cho detection (phản hồi nhanh)
+        self.total_blinks    = 0
+        self.eyes_closed_since: float | None = None  # timestamp mắt bắt đầu nhắm
 
-        # Head pose
-        self.head_down_cnt  = 0
-        self.head_turn_cnt  = 0
-        self.pitch          = 0.0
-        self.yaw            = 0.0
-        self.roll           = 0.0
+        # --- Blink rate analysis ----------------------------------------
+        self.blink_timestamps: deque[float] = deque()  # timestamps của mỗi blink
+        self.blink_rate      = 0.0     # blinks / phút hiện tại
 
-        # No-face
-        self.last_face_seen = time.time()
-        self.face_visible   = False
+        # --- MAR (time-based + variance) --------------------------------
+        self.last_mar        = 0.0
+        self.smooth_mar      = 0.0
+        self.detect_mar      = 0.0
+        self.yawn_count      = 0
+        self.mouth_open_since: float | None = None    # timestamp miệng bắt đầu mở
+        self.mar_history: deque[float] = deque(maxlen=30)  # MAR ~1s gần nhất
+        self.yawn_timestamps: deque[float] = deque()  # thời điểm mỗi lần ngáp
 
-        # Distraction eyes
-        self.gaze_counter   = 0
+        # --- Head pose ---------------------------------------------------
+        self.head_down_cnt   = 0
+        self.head_turn_cnt   = 0
+        self.pitch           = 0.0
+        self.yaw             = 0.0
+        self.roll            = 0.0
+        self.smooth_pitch    = 0.0
+        self.smooth_yaw      = 0.0
 
-        # Alerts
+        # --- Gaze detection ---------------------------------------------
+        self.gaze_off_since: float | None = None      # timestamp nhìn lệch
+        self.gaze_ratio      = 0.0     # 0 = center, 1 = edge
+
+        # --- Face bbox (for tracking) ------------------------------------
+        self.bbox            = None
+
+        # --- No-face -----------------------------------------------------
+        self.last_face_seen  = time.time()
+        self.face_visible    = False
+
+        # --- Alerts ------------------------------------------------------
         self.active_alerts: list[str] = []
         self.alert_history: list[AlertEvent] = []
+
+    def calibrate_ear(self, ear: float):
+        """Thu thập EAR samples trong giai đoạn calibration."""
+        if self._calibrated:
+            return
+        elapsed = time.time() - self._calibration_start
+        if elapsed <= EAR_CALIBRATION_SECS:
+            if ear > 0.15:  # chỉ lấy khi mắt mở (loại bỏ blink)
+                self._ear_calibration_samples.append(ear)
+        else:
+            if len(self._ear_calibration_samples) >= 10:
+                # Dùng median để loại outlier
+                sorted_samples = sorted(self._ear_calibration_samples)
+                n = len(sorted_samples)
+                self.ear_baseline = sorted_samples[n // 2]
+                self.ear_threshold = self.ear_baseline * EAR_ADAPTIVE_RATIO
+                # Clamp để tránh giá trị vô lý
+                self.ear_threshold = max(0.15, min(0.30, self.ear_threshold))
+            self._calibrated = True
+
+    def update_smooth(self, ear: float, mar: float, pitch: float, yaw: float):
+        """Cập nhật EMA kép: detect (nhanh) + display (mượt)"""
+        ad = EMA_ALPHA_DETECT
+        av = EMA_ALPHA_DISPLAY
+        # Detection EMA (phản hồi nhanh)
+        self.detect_ear   = ad * ear   + (1 - ad) * self.detect_ear
+        self.detect_mar   = ad * mar   + (1 - ad) * self.detect_mar
+        # Display EMA (mượt)
+        self.smooth_ear   = av * ear   + (1 - av) * self.smooth_ear
+        self.smooth_mar   = av * mar   + (1 - av) * self.smooth_mar
+        self.smooth_pitch = av * pitch + (1 - av) * self.smooth_pitch
+        self.smooth_yaw   = av * yaw   + (1 - av) * self.smooth_yaw
+        # Raw values
+        self.last_ear = ear
+        self.last_mar = mar
+        self.pitch    = pitch
+        self.yaw      = yaw
+        # MAR history cho variance check
+        self.mar_history.append(mar)
+
+    def update_blink_rate(self):
+        """Tính blink rate trong sliding window."""
+        now = time.time()
+        # Xóa blink cũ hơn window
+        while self.blink_timestamps and (now - self.blink_timestamps[0]) > BLINK_RATE_WINDOW_SECS:
+            self.blink_timestamps.popleft()
+        self.blink_rate = len(self.blink_timestamps)  # blinks / phút (window = 60s)
+
+    def recent_yawn_count(self) -> int:
+        """Đếm số lần ngáp trong COMBO_WINDOW_SECS gần nhất."""
+        now = time.time()
+        while self.yawn_timestamps and (now - self.yawn_timestamps[0]) > COMBO_WINDOW_SECS:
+            self.yawn_timestamps.popleft()
+        return len(self.yawn_timestamps)
+
+    def mar_variance(self) -> float:
+        """Variance của MAR trong ~1s gần nhất (phân biệt ngáp vs nói)."""
+        if len(self.mar_history) < 5:
+            return 0.0
+        arr = np.array(self.mar_history)
+        return float(np.var(arr))
 
 
 # =============================================================================
 # AUDIO MANAGER
 # =============================================================================
-
 class AudioManager:
-    """Quản lý phát âm thanh cảnh báo"""
     def __init__(self, sound_path: str = "alarm.wav"):
-        self.sound_path   = sound_path
-        self._alarm_on    = False
-        self._thread      = None
-        self._stop_queue  = queue.Queue()
+        self.sound_path  = sound_path
+        self._alarm_on   = False
+        self._thread     = None
+        self._stop_queue = queue.Queue()
 
     def play(self):
         if self._alarm_on:
             return
         if not os.path.exists(self.sound_path):
-            print(f"[AUDIO] File không tồn tại: {self.sound_path}")
             return
         self._alarm_on = True
         self._thread = Thread(target=self._play_loop, daemon=True)
@@ -235,6 +400,11 @@ class AudioManager:
     def stop(self):
         if self._alarm_on:
             self._alarm_on = False
+            if AUDIO_LIB == 'pygame':
+                try:
+                    pygame.mixer.stop()
+                except Exception:
+                    pass
             self._stop_queue.put(True)
 
     def _play_loop(self):
@@ -247,6 +417,10 @@ class AudioManager:
                         break
                     sound.play()
                     while pygame.mixer.get_busy() and self._alarm_on:
+                        if not self._stop_queue.empty():
+                            self._stop_queue.get()
+                            pygame.mixer.stop()
+                            return
                         pygame.time.Clock().tick(10)
             except Exception as e:
                 print(f"[AUDIO] pygame error: {e}")
@@ -263,48 +437,49 @@ class AudioManager:
 
 
 # =============================================================================
-# YOLO DETECTOR – phát hiện người và điện thoại
+# YOLO DETECTOR
 # =============================================================================
-
 class YOLODetector:
-    """
-    YOLOv8 detector cho:
-      - Đếm số người trong khung hình
-      - Phát hiện điện thoại
-      - Phát hiện các vật thể gây mất tập trung khác
-    """
     def __init__(self, model_name: str = "yolov8n.pt"):
-        self.model      = None
-        self.available  = YOLO_AVAILABLE
+        self.model     = None
+        self.available = YOLO_AVAILABLE
         if self.available:
             try:
                 print(f"[YOLO] Đang tải model {model_name}...")
-                self.model = YOLO(model_name)
+                # PyTorch 2.6+ mặc định weights_only=True → patch tạm
+                import torch
+                _original_load = torch.load
+                def _patched_load(*args, **kwargs):
+                    kwargs.setdefault("weights_only", False)
+                    return _original_load(*args, **kwargs)
+                torch.load = _patched_load
+                try:
+                    self.model = YOLO(model_name)
+                finally:
+                    torch.load = _original_load
                 print("[YOLO] Model tải thành công")
             except Exception as e:
                 print(f"[YOLO] Lỗi tải model: {e}")
                 self.available = False
 
     def detect(self, frame: np.ndarray):
-        """
-        Trả về:
-          - persons: list of (x1,y1,x2,y2, confidence)
-          - phones:  list of (x1,y1,x2,y2, confidence)
-          - all_detections: raw YOLO results
-        """
+        """Trả về persons, phones, raw_results.
+        Dùng confidence thấp hơn (YOLO_PHONE_CONF) rồi filter sau,
+        để phone detection tốt hơn mà không ảnh hưởng person."""
         persons, phones = [], []
         if not self.available or self.model is None:
             return persons, phones, None
-
-        results = self.model(frame, conf=YOLO_CONFIDENCE, verbose=False)
+        # Chạy YOLO với conf thấp nhất (phone), filter person riêng
+        min_conf = min(YOLO_PERSON_CONF, YOLO_PHONE_CONF)
+        results = self.model(frame, conf=min_conf, verbose=False)
         for r in results:
             for box in r.boxes:
                 cls  = int(box.cls[0])
                 conf = float(box.conf[0])
                 x1, y1, x2, y2 = map(int, box.xyxy[0])
-                if cls == YOLO_PERSON_ID:
+                if cls == YOLO_PERSON_ID and conf >= YOLO_PERSON_CONF:
                     persons.append((x1, y1, x2, y2, conf))
-                elif cls == YOLO_PHONE_ID:
+                elif cls == YOLO_PHONE_ID and conf >= YOLO_PHONE_CONF:
                     phones.append((x1, y1, x2, y2, conf))
         return persons, phones, results
 
@@ -324,33 +499,80 @@ class YOLODetector:
 
 
 # =============================================================================
-# FACIAL ANALYZER – EAR, MAR, Head Pose dùng MediaPipe + Dlib
+# UTILITY: bbox IoU & overlap
 # =============================================================================
+def _bbox_iou(a, b):
+    """Tính IoU giữa 2 bbox (x1,y1,x2,y2)"""
+    ax1, ay1, ax2, ay2 = a[:4]
+    bx1, by1, bx2, by2 = b[:4]
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter == 0:
+        return 0.0
+    area_a = (ax2 - ax1) * (ay2 - ay1)
+    area_b = (bx2 - bx1) * (by2 - by1)
+    return inter / max(area_a + area_b - inter, 1e-6)
 
+
+def _bbox_overlap_ratio(small, big):
+    """Tỉ lệ diện tích small nằm trong big"""
+    sx1, sy1, sx2, sy2 = small[:4]
+    bx1, by1, bx2, by2 = big[:4]
+    ix1 = max(sx1, bx1)
+    iy1 = max(sy1, by1)
+    ix2 = min(sx2, bx2)
+    iy2 = min(sy2, by2)
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    area_small = max((sx2 - sx1) * (sy2 - sy1), 1)
+    return inter / area_small
+
+
+def _bbox_center(bbox):
+    return ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+
+
+def _center_distance(a, b):
+    cx_a, cy_a = _bbox_center(a)
+    cx_b, cy_b = _bbox_center(b)
+    return math.hypot(cx_a - cx_b, cy_a - cy_b)
+
+
+# =============================================================================
+# FACIAL ANALYZER   (EAR, MAR, Head Pose)
+# =============================================================================
 class FacialAnalyzer:
-    """
-    Phân tích khuôn mặt:
-      - EAR (Eye Aspect Ratio) qua MediaPipe hoặc Dlib
-      - MAR (Mouth Aspect Ratio) qua MediaPipe
-      - Head pose estimation (pitch, yaw, roll)
-    """
+    """Phân tích khuôn mặt: EAR, MAR, Head Pose, Gaze (v3)."""
 
-    # Camera matrix reference points
+    # 3D model points cho solvePnP – thứ tự:
+    # Nose tip, Chin, Left eye corner, Right eye corner, Left mouth, Right mouth
     MODEL_POINTS = np.array([
-        (0.0,    0.0,    0.0),    # Nose tip
-        (0.0,   -330.0, -65.0),   # Chin
-        (-225.0, 170.0, -135.0),  # Left eye corner
-        (225.0,  170.0, -135.0),  # Right eye corner
-        (-150.0,-150.0, -125.0),  # Left mouth corner
-        (150.0, -150.0, -125.0),  # Right mouth corner
+        (  0.0,    0.0,    0.0),     # Nose tip
+        (  0.0, -330.0,  -65.0),     # Chin
+        (-225.0, 170.0, -135.0),     # Left eye corner
+        ( 225.0, 170.0, -135.0),     # Right eye corner
+        (-150.0,-150.0, -125.0),     # Left mouth corner
+        ( 150.0,-150.0, -125.0),     # Right mouth corner
     ], dtype=np.float64)
 
+    # MediaPipe iris landmark indices (chỉ có khi refine_landmarks=True)
+    # Left iris: 468-472, Right iris: 473-477
+    MP_LEFT_IRIS_CENTER  = 468
+    MP_RIGHT_IRIS_CENTER = 473
+
     def __init__(self, use_dlib: bool = True):
-        self.use_dlib    = use_dlib and DLIB_AVAILABLE
-        self.use_mp      = MP_AVAILABLE
+        self.use_dlib       = use_dlib and DLIB_AVAILABLE
+        self.use_mp         = MP_AVAILABLE
         self.dlib_detector  = None
         self.dlib_predictor = None
         self.face_mesh      = None
+        # CLAHE preprocessor
+        self._clahe = cv2.createCLAHE(
+            clipLimit=CLAHE_CLIP_LIMIT,
+            tileGridSize=CLAHE_GRID_SIZE
+        )
 
         if self.use_dlib:
             try:
@@ -367,87 +589,137 @@ class FacialAnalyzer:
 
         if self.use_mp:
             self.face_mesh = mp_face_mesh.FaceMesh(
-                max_num_faces  = 5,
-                refine_landmarks = True,
-                min_detection_confidence = 0.5,
-                min_tracking_confidence  = 0.5,
+                max_num_faces=5,
+                refine_landmarks=True,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
             )
 
-    # ── EAR ──────────────────────────────────────────────────────────────────
+    def enhance_frame(self, frame: np.ndarray) -> np.ndarray:
+        """Tiền xử lý ảnh bằng CLAHE trên L channel (LAB color space)."""
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        l = self._clahe.apply(l)
+        return cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2BGR)
 
+    def enhance_gray(self, gray: np.ndarray) -> np.ndarray:
+        """CLAHE trên ảnh grayscale (cho Dlib)."""
+        return self._clahe.apply(gray)
+
+    # ── EAR ──────────────────────────────────────────────────────────────
     @staticmethod
     def _ear(pts):
-        """Tính EAR từ 6 điểm landmark của mắt"""
+        """EAR = (|p2-p6| + |p3-p5|) / (2 * |p1-p4|)"""
         A = dist.euclidean(pts[1], pts[5])
         B = dist.euclidean(pts[2], pts[4])
         C = dist.euclidean(pts[0], pts[3])
         return (A + B) / (2.0 * max(C, 1e-6))
 
-    # ── MAR ──────────────────────────────────────────────────────────────────
-
+    # ── MAR (Dlib) ───────────────────────────────────────────────────────
     @staticmethod
-    def _mar(pts):
-        """Tính MAR từ 20 điểm landmark của miệng"""
-        if len(pts) < 4:
+    def _mar_dlib(pts_48_to_67):
+        """
+        MAR từ Dlib 68 landmarks.
+        Dùng 3 cặp dọc inner lip (61-67, 62-66, 63-65) / ngang (48-54).
+        indices relative to pts[48]:
+          inner top: idx 13(=61), 14(=62), 15(=63)
+          inner bot: idx 19(=67), 18(=66), 17(=65)
+          corners:   idx 0(=48), 6(=54)
+        """
+        pts = pts_48_to_67
+        if len(pts) < 20:
             return 0.0
-        top    = (pts[2][1] + pts[3][1]) / 2
-        bottom = (pts[9][1] + pts[10][1]) / 2
-        left   = pts[0][0]
-        right  = pts[6][0]
-        ver = abs(bottom - top)
-        hor = abs(right  - left)
-        return ver / max(hor, 1e-6)
+        v1 = dist.euclidean(pts[13], pts[19])  # 61-67
+        v2 = dist.euclidean(pts[14], pts[18])  # 62-66
+        v3 = dist.euclidean(pts[15], pts[17])  # 63-65
+        h  = dist.euclidean(pts[0], pts[6])    # 48-54
+        return (v1 + v2 + v3) / (3.0 * max(h, 1e-6))
 
-    # ── Head pose từ MediaPipe ────────────────────────────────────────────────
+    # ── MAR (MediaPipe) ─────────────────────────────────────────────────
+    @staticmethod
+    def _mar_mp(landmarks, w, h):
+        """
+        MAR từ MediaPipe: inner lip 13(top), 14(bottom), 78(left), 308(right).
+        Thêm cặp phụ 82-87, 312-317 cho chính xác.
+        """
+        def pt(i):
+            lm = landmarks[i]
+            return np.array([lm.x * w, lm.y * h])
 
-    def _head_pose_mp(self, face_landmarks, image_shape):
-        """Ước tính góc đầu từ MediaPipe face mesh"""
-        h, w = image_shape[:2]
-        focal = w
+        v1 = np.linalg.norm(pt(13)  - pt(14))    # center
+        v2 = np.linalg.norm(pt(82)  - pt(87))    # left inner
+        v3 = np.linalg.norm(pt(312) - pt(317))   # right inner
+        h_dist = np.linalg.norm(pt(78) - pt(308))
+        return (v1 + v2 + v3) / (3.0 * max(h_dist, 1e-6))
+
+    # ── Head Pose ────────────────────────────────────────────────────────
+    def _solve_head_pose(self, image_pts_6, frame_shape):
+        """
+        Tính pitch, yaw, roll từ 6 điểm ảnh.
+        Thứ tự: nose, chin, L_eye, R_eye, L_mouth, R_mouth
+        """
+        h, w = frame_shape[:2]
+        focal = w * FOCAL_LENGTH_RATIO  # cải thiện ước lượng focal length
         cam_matrix = np.array([
             [focal, 0,     w / 2],
             [0,     focal, h / 2],
-            [0,     0,     1   ]
+            [0,     0,     1    ]
         ], dtype=np.float64)
         dist_coeffs = np.zeros((4, 1))
 
-        # Chọn 6 landmark: nose, chin, left/right eye corner, left/right mouth
-        idx = [4, 152, 263, 33, 287, 57]  # nose, chin, R_eye, L_eye, R_mouth, L_mouth
-        image_pts = []
-        for i in idx:
-            lm = face_landmarks.landmark[i]
-            image_pts.append((lm.x * w, lm.y * h))
-        image_pts = np.array(image_pts, dtype=np.float64)
-
-        success, rot_vec, trs_vec = cv2.solvePnP(
-            self.MODEL_POINTS, image_pts, cam_matrix, dist_coeffs,
+        success, rvec, tvec = cv2.solvePnP(
+            self.MODEL_POINTS,
+            np.array(image_pts_6, dtype=np.float64),
+            cam_matrix, dist_coeffs,
             flags=cv2.SOLVEPNP_ITERATIVE
         )
         if not success:
-            return 0, 0, 0
+            return 0.0, 0.0, 0.0
 
-        rot_mat, _ = cv2.Rodrigues(rot_vec)
-        proj_mat   = np.hstack((rot_mat, trs_vec))
-        _, _, _, _, _, _, euler = cv2.decomposeProjectionMatrix(proj_mat)
-        pitch = float(euler[0])
-        yaw   = float(euler[1])
-        roll  = float(euler[2])
-        return pitch, yaw, roll
+        rmat, _ = cv2.Rodrigues(rvec)
+        proj    = np.hstack((rmat, tvec))
+        _, _, _, _, _, _, euler = cv2.decomposeProjectionMatrix(proj)
+        return float(euler[0]), float(euler[1]), float(euler[2])
 
-    # ── Phân tích MediaPipe ───────────────────────────────────────────────────
+    # ── Gaze ratio (MediaPipe iris) ─────────────────────────────────────
+    def _gaze_ratio_mp(self, lms, w, h):
+        """
+        Tính gaze ratio từ iris landmarks.
+        Trả về 0.0 (nhìn giữa) → 1.0 (nhìn cực lệch).
+        Dùng vị trí iris center so với eye corners.
+        """
+        if len(lms) < 478:  # cần refine_landmarks
+            return 0.0
 
+        def _pt(i):
+            return np.array([lms[i].x * w, lms[i].y * h])
+
+        # Left eye
+        l_iris  = _pt(self.MP_LEFT_IRIS_CENTER)
+        l_inner = _pt(133)   # left eye inner corner
+        l_outer = _pt(33)    # left eye outer corner
+        l_eye_w = max(np.linalg.norm(l_outer - l_inner), 1e-6)
+        l_center = (l_inner + l_outer) / 2.0
+        l_offset = np.linalg.norm(l_iris - l_center) / l_eye_w
+
+        # Right eye
+        r_iris  = _pt(self.MP_RIGHT_IRIS_CENTER)
+        r_inner = _pt(362)   # right eye inner corner
+        r_outer = _pt(263)   # right eye outer corner
+        r_eye_w = max(np.linalg.norm(r_outer - r_inner), 1e-6)
+        r_center = (r_inner + r_outer) / 2.0
+        r_offset = np.linalg.norm(r_iris - r_center) / r_eye_w
+
+        return float((l_offset + r_offset) / 2.0)
+
+    # ── MediaPipe analyze ────────────────────────────────────────────────
     def analyze_mp(self, frame: np.ndarray):
-        """
-        Phân tích một frame với MediaPipe FaceMesh.
-        Trả về list kết quả cho mỗi khuôn mặt tìm thấy:
-          [{ 'ear': float, 'mar': float,
-             'pitch': float, 'yaw': float, 'roll': float,
-             'landmarks': ... }]
-        """
         if not self.use_mp or self.face_mesh is None:
             return []
 
-        rgb   = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        # Tiền xử lý CLAHE trước khi đưa vào MediaPipe
+        enhanced = self.enhance_frame(frame)
+        rgb    = cv2.cvtColor(enhanced, cv2.COLOR_BGR2RGB)
         result = self.face_mesh.process(rgb)
         faces  = []
 
@@ -455,10 +727,9 @@ class FacialAnalyzer:
             return faces
 
         h, w = frame.shape[:2]
-        for face_landmarks in result.multi_face_landmarks:
-            lms = face_landmarks.landmark
+        for face_lms in result.multi_face_landmarks:
+            lms = face_lms.landmark
 
-            # EAR
             def _pts(indices):
                 return [(int(lms[i].x * w), int(lms[i].y * h)) for i in indices]
 
@@ -466,103 +737,77 @@ class FacialAnalyzer:
             right_pts = _pts(MP_RIGHT_EYE)
             ear = (self._ear(left_pts) + self._ear(right_pts)) / 2.0
 
-            # MAR
-            mouth_pts = _pts(MP_MOUTH[:20])
-            mar = self._mar(mouth_pts) if len(mouth_pts) >= 12 else 0.0
+            mar = self._mar_mp(lms, w, h)
 
             # Head pose
-            pitch, yaw, roll = self._head_pose_mp(face_landmarks, frame.shape)
+            hp_indices = [4, 152, 33, 263, 57, 287]
+            image_pts = [(lms[i].x * w, lms[i].y * h) for i in hp_indices]
+            pitch, yaw, roll = self._solve_head_pose(image_pts, frame.shape)
+
+            # Gaze ratio từ iris
+            gaze_ratio = self._gaze_ratio_mp(lms, w, h)
+
+            # Bbox from landmarks
+            xs = [int(lms[i].x * w) for i in range(min(468, len(lms)))]
+            ys = [int(lms[i].y * h) for i in range(min(468, len(lms)))]
+            margin = 15
+            bbox = (max(0, min(xs) - margin), max(0, min(ys) - margin),
+                    min(w, max(xs) + margin), min(h, max(ys) + margin))
+
+            mouth_pts = _pts(MP_MOUTH_OUTER[:20]) if len(MP_MOUTH_OUTER) >= 20 else []
 
             faces.append({
-                'ear'       : ear,
-                'mar'       : mar,
-                'pitch'     : pitch,
-                'yaw'       : yaw,
-                'roll'      : roll,
-                'landmarks' : face_landmarks,
-                'left_eye'  : left_pts,
-                'right_eye' : right_pts,
-                'mouth'     : mouth_pts,
+                'ear': ear, 'mar': mar,
+                'pitch': pitch, 'yaw': yaw, 'roll': roll,
+                'gaze_ratio': gaze_ratio,
+                'landmarks': face_lms,
+                'left_eye': left_pts, 'right_eye': right_pts,
+                'mouth': mouth_pts, 'bbox': bbox,
             })
         return faces
 
-    # ── Phân tích Dlib (backup) ───────────────────────────────────────────────
-
+    # ── Dlib analyze ─────────────────────────────────────────────────────
     def analyze_dlib(self, frame: np.ndarray):
-        """Phân tích frame bằng Dlib: EAR, MAR, Head Pose từ 68 landmarks"""
         if not self.use_dlib:
             return []
-        h, w = frame.shape[:2]
+        h, w  = frame.shape[:2]
         gray  = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        rects = self.dlib_detector(gray, 0)
+        # Tiền xử lý CLAHE cho Dlib (cải thiện ánh sáng yếu)
+        gray  = self.enhance_gray(gray)
+        rects = self.dlib_detector(gray, 1)
         faces = []
+
         for rect in rects:
             shape = self.dlib_predictor(gray, rect)
             pts   = [(shape.part(i).x, shape.part(i).y) for i in range(68)]
 
-            # EAR
-            left   = pts[36:42]
-            right  = pts[42:48]
-            ear    = (self._ear(left) + self._ear(right)) / 2.0
+            left_eye  = pts[36:42]
+            right_eye = pts[42:48]
+            ear = (self._ear(left_eye) + self._ear(right_eye)) / 2.0
 
-            # MAR – dùng điểm miệng 48-67 (outer + inner lips)
-            mouth_outer = pts[48:68]
-            # vertical: điểm 51 (top) và 57 (bottom), horizontal: 48 (left) 54 (right)
-            top_lip    = pts[51]
-            bot_lip    = pts[57]
-            left_mouth = pts[48]
-            right_mouth= pts[54]
-            mar_ver    = dist.euclidean(top_lip, bot_lip)
-            mar_hor    = dist.euclidean(left_mouth, right_mouth)
-            mar        = mar_ver / max(mar_hor, 1e-6)
+            mouth_all = pts[48:68]
+            mar = self._mar_dlib(mouth_all)
 
-            # Head pose từ 6 điểm Dlib chuẩn
-            image_pts = np.array([
-                pts[30],   # nose tip
-                pts[8],    # chin
-                pts[36],   # left eye corner
-                pts[45],   # right eye corner
-                pts[48],   # left mouth
-                pts[54],   # right mouth
-            ], dtype=np.float64)
+            # Head pose
+            image_pts = [
+                pts[30], pts[8], pts[36], pts[45], pts[48], pts[54]
+            ]
+            pitch, yaw, roll = self._solve_head_pose(image_pts, frame.shape)
 
-            focal    = w
-            cam_mat  = np.array([[focal, 0, w / 2],
-                                 [0, focal, h / 2],
-                                 [0, 0, 1]], dtype=np.float64)
-            dist_c   = np.zeros((4, 1))
-
-            pitch, yaw, roll = 0.0, 0.0, 0.0
-            try:
-                ok, rvec, tvec = cv2.solvePnP(
-                    self.MODEL_POINTS, image_pts, cam_mat, dist_c,
-                    flags=cv2.SOLVEPNP_ITERATIVE)
-                if ok:
-                    rmat, _ = cv2.Rodrigues(rvec)
-                    proj    = np.hstack((rmat, tvec))
-                    _, _, _, _, _, _, euler = cv2.decomposeProjectionMatrix(proj)
-                    pitch = float(euler[0])
-                    yaw   = float(euler[1])
-                    roll  = float(euler[2])
-            except Exception:
-                pass
+            bbox = (rect.left(), rect.top(), rect.right(), rect.bottom())
 
             faces.append({
-                'ear'       : ear,
-                'mar'       : mar,
-                'pitch'     : pitch,
-                'yaw'       : yaw,
-                'roll'      : roll,
-                'landmarks' : pts,
-                'left_eye'  : left,
-                'right_eye' : right,
-                'mouth'     : mouth_outer,
-                'bbox'      : (rect.left(), rect.top(), rect.right(), rect.bottom()),
+                'ear': ear, 'mar': mar,
+                'pitch': pitch, 'yaw': yaw, 'roll': roll,
+                'gaze_ratio': 0.0,  # Dlib không có iris → gaze = 0
+                'landmarks': pts,
+                'left_eye': left_eye, 'right_eye': right_eye,
+                'mouth': mouth_all, 'bbox': bbox,
             })
         return faces
 
     def analyze(self, frame: np.ndarray):
-        """Phân tích frame - ưu tiên MediaPipe, fallback Dlib"""
+        """Ưu tiên MediaPipe, fallback Dlib"""
         faces = []
         if self.use_mp and mp_face_mesh is not None:
             faces = self.analyze_mp(frame)
@@ -572,11 +817,111 @@ class FacialAnalyzer:
 
 
 # =============================================================================
-# BEHAVIOR ANALYZER – logic cảnh báo cho từng người
+# FACE TRACKER  – matching faces giữa các frame bằng IOU
 # =============================================================================
+class FaceTracker:
+    """Gán person_id ổn định qua IOU matching bbox giữa frames.
+    v3: thêm grace period — giữ person state thêm N frame sau khi mất."""
 
+    def __init__(self):
+        self._next_id = 0
+        self._prev_faces: dict[int, tuple] = {}   # pid -> bbox
+        self._grace_counter: dict[int, int] = {}   # pid -> frames since last seen
+
+    def update(self, face_bboxes: list[tuple]) -> list[int]:
+        """Nhận list bbox, trả về list person_id tương ứng."""
+        if not face_bboxes:
+            # Tăng grace counter cho tất cả, xóa nếu hết grace
+            expired = []
+            for pid in self._grace_counter:
+                self._grace_counter[pid] += 1
+                if self._grace_counter[pid] > FACE_TRACK_GRACE_FRAMES:
+                    expired.append(pid)
+            for pid in expired:
+                self._prev_faces.pop(pid, None)
+                self._grace_counter.pop(pid, None)
+            return []
+
+        n = len(face_bboxes)
+
+        if not self._prev_faces:
+            ids = []
+            new_prev = {}
+            for bbox in face_bboxes:
+                pid = self._next_id
+                self._next_id += 1
+                ids.append(pid)
+                new_prev[pid] = bbox
+            self._prev_faces = new_prev
+            self._grace_counter = {pid: 0 for pid in new_prev}
+            return ids
+
+        prev_ids    = list(self._prev_faces.keys())
+        prev_bboxes = list(self._prev_faces.values())
+        m = len(prev_ids)
+
+        iou_matrix = np.zeros((n, m))
+        for i, cur_bb in enumerate(face_bboxes):
+            for j, prev_bb in enumerate(prev_bboxes):
+                iou_matrix[i, j] = _bbox_iou(cur_bb, prev_bb)
+
+        used_cur  = set()
+        used_prev = set()
+        assigned  = [None] * n
+
+        while True:
+            if len(used_cur) == n or len(used_prev) == m:
+                break
+            best_val = -1
+            best_i, best_j = -1, -1
+            for i in range(n):
+                if i in used_cur:
+                    continue
+                for j in range(m):
+                    if j in used_prev:
+                        continue
+                    if iou_matrix[i, j] > best_val:
+                        best_val = iou_matrix[i, j]
+                        best_i, best_j = i, j
+            if best_val < FACE_TRACK_IOU_MIN:
+                break
+            assigned[best_i] = prev_ids[best_j]
+            used_cur.add(best_i)
+            used_prev.add(best_j)
+
+        for i in range(n):
+            if assigned[i] is None:
+                assigned[i] = self._next_id
+                self._next_id += 1
+
+        # Cập nhật prev_faces: matched + grace period cho unmatched
+        new_prev = {}
+        new_grace = {}
+        matched_pids = set(assigned)
+
+        for i, pid in enumerate(assigned):
+            new_prev[pid] = face_bboxes[i]
+            new_grace[pid] = 0  # vừa thấy → reset grace
+
+        # Giữ lại unmatched prev faces trong grace period
+        for pid in prev_ids:
+            if pid not in matched_pids:
+                grace = self._grace_counter.get(pid, 0) + 1
+                if grace <= FACE_TRACK_GRACE_FRAMES:
+                    new_prev[pid] = self._prev_faces[pid]  # giữ bbox cũ
+                    new_grace[pid] = grace
+
+        self._prev_faces = new_prev
+        self._grace_counter = new_grace
+
+        return assigned
+
+
+# =============================================================================
+# BEHAVIOR ANALYZER – logic cảnh báo (dùng smooth values)
+# =============================================================================
 class BehaviorAnalyzer:
-    """Áp dụng logic phát hiện hành vi lên kết quả facial analysis"""
+    """v3: time-based, adaptive EAR, gaze, blink rate, yawn/talk separation."""
 
     def __init__(self):
         self.states: dict[int, PersonState] = {}
@@ -586,213 +931,281 @@ class BehaviorAnalyzer:
             self.states[person_id] = PersonState(person_id)
         return self.states[person_id]
 
-    def analyze(self, person_id: int, face_data: dict, yolo_phones: list) -> list[AlertEvent]:
-        """Trả về danh sách AlertEvent cho người này trong frame này"""
+    def analyze(self, person_id: int, face_data: dict,
+                phones_for_person: list) -> list[AlertEvent]:
+        """Phân tích hành vi cho 1 học sinh (v3)."""
         alerts = []
-        st     = self.get_state(person_id)
+        now = time.time()
+        st = self.get_state(person_id)
         st.face_visible   = True
-        st.last_face_seen = time.time()
+        st.last_face_seen = now
 
-        ear   = face_data.get('ear', 1.0)
+        ear   = face_data.get('ear', 0.3)
         mar   = face_data.get('mar', 0.0)
         pitch = face_data.get('pitch', 0.0)
         yaw   = face_data.get('yaw', 0.0)
+        gaze  = face_data.get('gaze_ratio', 0.0)
+        bbox  = face_data.get('bbox')
 
-        st.last_ear = ear
-        st.last_mar = mar
-        st.pitch    = pitch
-        st.yaw      = yaw
+        # Adaptive EAR calibration (4s đầu tiên)
+        st.calibrate_ear(ear)
 
-        # 1. Drowsy / Microsleep: EAR
-        if ear < EAR_THRESH:
-            st.ear_counter += 1
+        st.update_smooth(ear, mar, pitch, yaw)
+        if bbox:
+            st.bbox = bbox
+
+        # Dùng detect EMA (phản hồi nhanh) cho logic cảnh báo
+        d_ear   = st.detect_ear
+        d_mar   = st.detect_mar
+        s_pitch = st.smooth_pitch  # head pose dùng display EMA (ổn định hơn)
+        s_yaw   = st.smooth_yaw
+
+        # ── 1. EAR: Blink / Drowsy / Microsleep (TIME-BASED) ────────────
+        ear_thresh = st.ear_threshold  # adaptive per person
+
+        if d_ear < ear_thresh:
+            # Mắt đang nhắm
+            if st.eyes_closed_since is None:
+                st.eyes_closed_since = now
+            closed_duration = now - st.eyes_closed_since
+
+            if closed_duration >= MICROSLEEP_TIME_SECS:
+                alerts.append(AlertEvent("MICROSLEEP", SEVERITY_CRITICAL,
+                    f"Mắt nhắm {closed_duration:.1f}s (EAR={d_ear:.3f})",
+                    person_id))
+            elif closed_duration >= DROWSY_TIME_SECS:
+                alerts.append(AlertEvent("DROWSY", SEVERITY_HIGH,
+                    f"Mắt nhắm {closed_duration:.1f}s (EAR={d_ear:.3f})",
+                    person_id))
         else:
-            if st.ear_counter >= EAR_CONSEC_FRAMES:
-                st.total_blinks += 1
-            st.ear_counter = 0
+            # Mắt mở — kiểm tra blink
+            if st.eyes_closed_since is not None:
+                closed_dur = now - st.eyes_closed_since
+                # Blink hợp lệ: 0.05s - 0.4s
+                if 0.05 <= closed_dur < DROWSY_TIME_SECS:
+                    st.total_blinks += 1
+                    st.blink_timestamps.append(now)
+                st.eyes_closed_since = None
 
-        if st.ear_counter >= EAR_CONSEC_FRAMES:
-            severity = SEVERITY_HIGH if st.ear_counter >= EAR_CONSEC_FRAMES * 2 else SEVERITY_MEDIUM
-            label    = "MICROSLEEP" if st.ear_counter >= EAR_CONSEC_FRAMES * 2 else "DROWSY"
-            alerts.append(AlertEvent(label, severity,
-                f"Mắt nhắm {st.ear_counter} frame liên tiếp (EAR={ear:.3f})",
-                person_id))
+        # Cập nhật blink rate
+        st.update_blink_rate()
 
-        # 2. Yawning: MAR
-        if mar > MAR_THRESH:
-            st.mar_counter += 1
+        # ── 1b. Blink Rate Analysis ──────────────────────────────────────
+        if st._calibrated and len(st.blink_timestamps) >= 3:
+            if st.blink_rate < BLINK_RATE_LOW:
+                alerts.append(AlertEvent("DROWSY", SEVERITY_MEDIUM,
+                    f"Nhịp nháy mắt thấp ({st.blink_rate}/phút)",
+                    person_id))
+            elif st.blink_rate > BLINK_RATE_HIGH:
+                alerts.append(AlertEvent("FATIGUE_HIGH", SEVERITY_MEDIUM,
+                    f"Nhịp nháy mắt cao ({st.blink_rate}/phút)",
+                    person_id))
+
+        # ── 2. MAR: Yawning (time-based + variance filter) ──────────────
+        if d_mar > MAR_THRESH:
+            if st.mouth_open_since is None:
+                st.mouth_open_since = now
+            open_duration = now - st.mouth_open_since
+            mar_var = st.mar_variance()
+
+            # Phân biệt ngáp vs nói:
+            # - Ngáp: MAR ổn định (variance thấp), kéo dài 1.5-6s
+            # - Nói:  MAR dao động (variance cao)
+            is_talking = mar_var > MAR_TALK_VARIANCE
+
+            if (not is_talking
+                    and MAR_YAWN_MIN_SECS <= open_duration <= MAR_YAWN_MAX_SECS):
+                alerts.append(AlertEvent("YAWNING", SEVERITY_MEDIUM,
+                    f"Ngáp {open_duration:.1f}s (MAR={d_mar:.3f})",
+                    person_id))
         else:
-            if st.mar_counter >= MAR_CONSEC_FRAMES:
-                st.yawn_count += 1
-            st.mar_counter = 0
+            # Miệng đóng — ghi nhận ngáp nếu đủ dài
+            if st.mouth_open_since is not None:
+                dur = now - st.mouth_open_since
+                mar_var = st.mar_variance()
+                if (MAR_YAWN_MIN_SECS <= dur <= MAR_YAWN_MAX_SECS
+                        and mar_var <= MAR_TALK_VARIANCE):
+                    st.yawn_count += 1
+                    st.yawn_timestamps.append(now)
+                st.mouth_open_since = None
 
-        if st.mar_counter >= MAR_CONSEC_FRAMES:
-            alerts.append(AlertEvent("YAWNING", SEVERITY_MEDIUM,
-                f"Ngáp phát hiện (MAR={mar:.3f})", person_id))
-
-        # 3. Head down
-        if pitch > PITCH_DOWN_THRESH:
+        # ── 3. Head down (+ combo với EAR) ───────────────────────────────
+        if s_pitch > PITCH_DOWN_THRESH:
             st.head_down_cnt += 1
         else:
-            st.head_down_cnt = max(0, st.head_down_cnt - 1)
+            st.head_down_cnt = max(0, st.head_down_cnt - 2)
 
         if st.head_down_cnt >= HEAD_POSE_FRAMES:
-            alerts.append(AlertEvent("HEAD_DOWN", SEVERITY_MEDIUM,
-                f"Cúi đầu (pitch={pitch:.1f}°)", person_id))
+            # Combo: cúi đầu + mắt nhắm → ngủ gục (HIGH)
+            if d_ear < ear_thresh:
+                alerts.append(AlertEvent("HEAD_DOWN", SEVERITY_HIGH,
+                    f"Ngủ gục: cúi đầu + mắt nhắm (pitch={s_pitch:.1f}°)",
+                    person_id))
+            else:
+                # Cúi đầu alone → có thể viết bài (MEDIUM)
+                alerts.append(AlertEvent("HEAD_DOWN", SEVERITY_MEDIUM,
+                    f"Cúi đầu (pitch={s_pitch:.1f}°)", person_id))
 
-        # 4. Head turning
-        if abs(yaw) > YAW_THRESH:
+        # ── 4. Head turn ─────────────────────────────────────────────────
+        if abs(s_yaw) > YAW_THRESH:
             st.head_turn_cnt += 1
         else:
-            st.head_turn_cnt = max(0, st.head_turn_cnt - 1)
+            st.head_turn_cnt = max(0, st.head_turn_cnt - 2)
 
         if st.head_turn_cnt >= HEAD_POSE_FRAMES:
-            direction = "trái" if yaw < 0 else "phải"
+            direction = "trái" if s_yaw < 0 else "phải"
             alerts.append(AlertEvent("HEAD_TURN", SEVERITY_MEDIUM,
-                f"Quay đầu {direction} (yaw={yaw:.1f}°)", person_id))
+                f"Quay đầu {direction} (yaw={s_yaw:.1f}°)", person_id))
 
-        # 5. Phone usage (YOLO) – bất kỳ phone nào trong frame
-        if len(yolo_phones) > 0:
+        # ── 5. Gaze detection (iris-based) ───────────────────────────────
+        st.gaze_ratio = gaze
+        if gaze > GAZE_OFF_CENTER_THRESH:
+            if st.gaze_off_since is None:
+                st.gaze_off_since = now
+            gaze_duration = now - st.gaze_off_since
+            if gaze_duration >= GAZE_CONSEC_SECS:
+                alerts.append(AlertEvent("DISTRACTED", SEVERITY_MEDIUM,
+                    f"Mất tập trung {gaze_duration:.1f}s (gaze={gaze:.2f})",
+                    person_id))
+        else:
+            st.gaze_off_since = None
+
+        # ── 6. Phone usage ───────────────────────────────────────────────
+        if len(phones_for_person) > 0:
             alerts.append(AlertEvent("PHONE_USE", SEVERITY_HIGH,
-                f"Phát hiện {len(yolo_phones)} điện thoại trong khung hình",
+                f"Dùng điện thoại ({len(phones_for_person)} phone gần)",
                 person_id))
 
-        # 6. Yawn + drowsy combo = CRITICAL
-        if st.yawn_count >= 2 and st.ear_counter > 0:
+        # ── 7. Combo: Yawn (sliding window) + drowsy = CRITICAL ─────────
+        recent_yawns = st.recent_yawn_count()
+        eyes_closing = st.eyes_closed_since is not None
+        if recent_yawns >= COMBO_YAWN_THRESHOLD and eyes_closing:
             alerts.append(AlertEvent("FATIGUE_HIGH", SEVERITY_CRITICAL,
-                f"Mệt mỏi nghiêm trọng: ngáp {st.yawn_count} lần + mắt nhắm",
+                f"Mệt mỏi: ngáp {recent_yawns} lần (5 phút) + mắt nhắm",
                 person_id))
 
         return alerts
 
-    def check_no_face(self, all_face_ids_seen: list[int]) -> list[AlertEvent]:
-        """Kiểm tra người nào không thấy mặt quá lâu"""
+    def check_no_face(self, visible_ids: set) -> list[AlertEvent]:
         alerts = []
         for pid, st in self.states.items():
-            if pid not in all_face_ids_seen:
+            if pid not in visible_ids:
                 st.face_visible = False
                 elapsed = time.time() - st.last_face_seen
                 if elapsed > NO_FACE_SECONDS:
                     alerts.append(AlertEvent("NO_FACE", SEVERITY_MEDIUM,
-                        f"Không thấy khuôn mặt {elapsed:.1f}s", pid))
+                        f"Không thấy mặt {elapsed:.1f}s", pid))
         return alerts
 
 
 # =============================================================================
-# OVERLAY RENDERER – vẽ thông tin lên frame
+# OVERLAY RENDERER
 # =============================================================================
-
 class OverlayRenderer:
-    """Vẽ thông tin realtime lên frame video"""
-
     SEVERITY_COLORS = {
-        SEVERITY_LOW     : COLOR_GREEN,
-        SEVERITY_MEDIUM  : COLOR_YELLOW,
-        SEVERITY_HIGH    : COLOR_ORANGE,
+        SEVERITY_LOW:      COLOR_GREEN,
+        SEVERITY_MEDIUM:   COLOR_YELLOW,
+        SEVERITY_HIGH:     COLOR_ORANGE,
         SEVERITY_CRITICAL: COLOR_RED,
     }
 
-    BEHAVIOR_EMOJIS = {
-        "DROWSY"      : "😴",
-        "MICROSLEEP"  : "💤",
-        "YAWNING"     : "🥱",
-        "HEAD_DOWN"   : "👇",
-        "HEAD_TURN"   : "👀",
-        "PHONE_USE"   : "📱",
-        "DISTRACTED"  : "🔍",
-        "NO_FACE"     : "❓",
-        "MULTI_PERSON": "👥",
-        "FATIGUE_HIGH": "⚠️",
-        "NORMAL"      : "✅",
+    VN_LABELS = {
+        "DROWSY":       "Ngủ gật",
+        "MICROSLEEP":   "Ngủ sâu",
+        "YAWNING":      "Ngáp",
+        "HEAD_DOWN":    "Cúi đầu",
+        "HEAD_TURN":    "Quay đầu",
+        "PHONE_USE":    "Điện thoại",
+        "DISTRACTED":   "Mất tập trung",
+        "NO_FACE":      "Không thấy mặt",
+        "MULTI_PERSON": "Nhiều người",
+        "FATIGUE_HIGH": "Mệt mỏi nghiêm trọng",
+        "NORMAL":       "Bình thường",
     }
 
-    def draw_metrics_panel(self, frame: np.ndarray,
-                           states: dict, alerts: list[AlertEvent]) -> np.ndarray:
-        """Vẽ panel thông tin ở góc trên trái"""
+    def draw_metrics_panel(self, frame, states, alerts):
         h, w = frame.shape[:2]
         panel_w = 320
-        panel_h = min(40 + len(states) * 70 + 30, h)
+        panel_h = min(40 + len(states) * 80 + 30, h)
 
         overlay = frame.copy()
         cv2.rectangle(overlay, (0, 0), (panel_w, panel_h), (15, 15, 15), -1)
         cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
 
         y = 20
-        cv2.putText(frame, "STUDENT MONITOR",
-                    (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
-                    COLOR_CYAN, 1, cv2.LINE_AA)
+        put_vn_text(frame, "GIÁM SÁT HỌC SINH",
+                    (10, y - 14), font_size=16, color=(255, 200, 0))
         y += 8
         cv2.line(frame, (10, y), (panel_w - 10, y), COLOR_CYAN, 1)
         y += 18
 
         for pid, st in states.items():
-            # Header
+            if not st.face_visible and (time.time() - st.last_face_seen > 10):
+                continue
+
             face_color = COLOR_GREEN if st.face_visible else COLOR_RED
-            cv2.putText(frame, f"Student #{pid + 1}",
-                        (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                        face_color, 1, cv2.LINE_AA)
+            pil_clr = (face_color[2], face_color[1], face_color[0])
+            put_vn_text(frame, f"Học sinh #{pid + 1}",
+                        (10, y - 12), font_size=14, color=pil_clr)
             y += 16
 
-            # EAR bar
-            ear_val = max(0.0, min(1.0, st.last_ear / 0.4))
+            ear_val = max(0.0, min(1.0, st.smooth_ear / 0.4))
             bar_w   = int(ear_val * 120)
-            ear_clr = COLOR_GREEN if st.last_ear > EAR_THRESH else COLOR_RED
+            ear_clr = COLOR_GREEN if st.smooth_ear > st.ear_threshold else COLOR_RED
             cv2.rectangle(frame, (10, y), (130, y + 8), (60, 60, 60), -1)
             cv2.rectangle(frame, (10, y), (10 + bar_w, y + 8), ear_clr, -1)
-            cv2.putText(frame, f"EAR:{st.last_ear:.2f}",
-                        (135, y + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+            # Hiển thị cả threshold adaptive
+            thresh_txt = f"EAR:{st.smooth_ear:.2f}/{st.ear_threshold:.2f}"
+            if not st._calibrated:
+                thresh_txt += " [cal]"
+            cv2.putText(frame, thresh_txt,
+                        (135, y + 8), cv2.FONT_HERSHEY_SIMPLEX, 0.35,
                         COLOR_WHITE, 1, cv2.LINE_AA)
             y += 14
 
-            # MAR + head
             cv2.putText(frame,
-                        f"MAR:{st.last_mar:.2f}  P:{st.pitch:.0f} Y:{st.yaw:.0f}",
+                        f"MAR:{st.smooth_mar:.2f}  P:{st.smooth_pitch:.0f} Y:{st.smooth_yaw:.0f}",
                         (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
                         COLOR_WHITE, 1, cv2.LINE_AA)
             y += 14
 
-            # Stats
             cv2.putText(frame,
-                        f"Blinks:{st.total_blinks}  Yawns:{st.yawn_count}",
-                        (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                        f"Blinks:{st.total_blinks}({st.blink_rate:.0f}/m)"
+                        f"  Yawns:{st.yawn_count}  Gz:{st.gaze_ratio:.2f}",
+                        (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.35,
                         COLOR_WHITE, 1, cv2.LINE_AA)
-            y += 16
+            y += 18
 
         return frame
 
-    def draw_alert_banner(self, frame: np.ndarray,
-                          alerts: list[AlertEvent]) -> np.ndarray:
-        """Vẽ banner cảnh báo nổi bật"""
+    def draw_alert_banner(self, frame, alerts):
         if not alerts:
             return frame
         h, w = frame.shape[:2]
 
-        # Lấy alert nghiêm trọng nhất
         severity_order = {SEVERITY_LOW: 0, SEVERITY_MEDIUM: 1,
                           SEVERITY_HIGH: 2, SEVERITY_CRITICAL: 3}
         top_alert = max(alerts, key=lambda a: severity_order.get(a.severity, 0))
         color     = self.SEVERITY_COLORS.get(top_alert.severity, COLOR_RED)
 
-        # Flash effect
         if top_alert.severity == SEVERITY_CRITICAL:
-            t = time.time()
-            if int(t * 4) % 2 == 0:
+            if int(time.time() * 4) % 2 == 0:
                 color = COLOR_RED
             else:
                 color = COLOR_ORANGE
 
-        # Banner
-        banner_h = 55
+        banner_h = 60
         overlay  = frame.copy()
         cv2.rectangle(overlay, (0, h - banner_h), (w, h), (10, 10, 10), -1)
         cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
 
-        label = top_alert.behavior_type.replace("_", " ")
-        cv2.putText(frame, f"  ⚠  {label}  —  {top_alert.message}",
-                    (10, h - 18), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
-                    color, 2, cv2.LINE_AA)
+        vn_label   = self.VN_LABELS.get(top_alert.behavior_type, top_alert.behavior_type)
+        person_txt = f"HS #{top_alert.person_id + 1}" if top_alert.person_id >= 0 else ""
+        banner_text = f"[!] {person_txt} {vn_label}: {top_alert.message}"
+        pil_color = (color[2], color[1], color[0])
+        put_vn_text(frame, banner_text, (10, h - banner_h + 8),
+                    font_size=20, color=pil_color)
 
-        # Severity badge
         badge_txt = top_alert.severity
         (tw, _), _ = cv2.getTextSize(badge_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
         cv2.rectangle(frame, (w - tw - 20, h - banner_h + 5),
@@ -801,37 +1214,69 @@ class OverlayRenderer:
                     (w - tw - 12, h - banner_h + 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_BLACK, 1, cv2.LINE_AA)
 
-        # Đường viền màu theo severity
+        if len(alerts) > 1:
+            others = []
+            for a in alerts:
+                if a is not top_alert:
+                    pid_s = f"HS#{a.person_id + 1}" if a.person_id >= 0 else ""
+                    vn = self.VN_LABELS.get(a.behavior_type, a.behavior_type)
+                    others.append(f"{pid_s} {vn}")
+            if others:
+                line2 = "  |  ".join(others[:3])
+                put_vn_text(frame, line2, (10, h - banner_h + 34),
+                            font_size=15, color=(200, 200, 200))
+
         cv2.rectangle(frame, (0, 0), (w - 1, h - 1), color, 3)
         return frame
 
-    def draw_face_landmarks(self, frame: np.ndarray, face_data: dict) -> np.ndarray:
-        """Vẽ landmarks mắt, miệng và bounding box khuôn mặt"""
+    def draw_face_landmarks(self, frame, face_data, person_id=-1, alerts=None):
         for pt in face_data.get('left_eye', []):
             cv2.circle(frame, pt, 2, COLOR_GREEN, -1, cv2.LINE_AA)
         for pt in face_data.get('right_eye', []):
             cv2.circle(frame, pt, 2, COLOR_GREEN, -1, cv2.LINE_AA)
         for pt in face_data.get('mouth', []):
             cv2.circle(frame, pt, 1, COLOR_YELLOW, -1, cv2.LINE_AA)
-        # Bounding box khuôn mặt (Dlib)
+
         bbox = face_data.get('bbox')
+        label_x, label_y = 10, 30
         if bbox:
             cv2.rectangle(frame, (bbox[0], bbox[1]), (bbox[2], bbox[3]),
                           COLOR_CYAN, 1)
+            label_x = bbox[0]
+            label_y = bbox[1] - 8
+        else:
+            eyes = face_data.get('left_eye', []) + face_data.get('right_eye', [])
+            if eyes:
+                min_y = min(p[1] for p in eyes)
+                avg_x = sum(p[0] for p in eyes) // max(len(eyes), 1)
+                label_x = avg_x - 30
+                label_y = min_y - 15
+
+        if person_id >= 0:
+            label = f"HS #{person_id + 1}"
+            color = COLOR_GREEN
+            if alerts:
+                sev_ord = {SEVERITY_LOW: 0, SEVERITY_MEDIUM: 1,
+                           SEVERITY_HIGH: 2, SEVERITY_CRITICAL: 3}
+                worst = max(alerts, key=lambda a: sev_ord.get(a.severity, 0))
+                color = self.SEVERITY_COLORS.get(worst.severity, COLOR_RED)
+                vn = self.VN_LABELS.get(worst.behavior_type, worst.behavior_type)
+                label = f"HS #{person_id + 1} - {vn}"
+
+            pil_color = (color[2], color[1], color[0])
+            put_vn_text(frame, label, (max(0, label_x), max(0, label_y)),
+                        font_size=16, color=pil_color, bg_color=(10, 10, 10))
+
         return frame
 
-    def draw_multi_person_warning(self, frame: np.ndarray,
-                                  n_persons: int) -> np.ndarray:
+    def draw_multi_person_warning(self, frame, n_persons):
         if n_persons > 1:
             h, w = frame.shape[:2]
-            cv2.putText(frame,
-                        f"STUDENTS: {n_persons} detected",
-                        (w // 2 - 150, 35),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, COLOR_CYAN, 2, cv2.LINE_AA)
+            put_vn_text(frame, f"Phát hiện: {n_persons} học sinh",
+                        (w // 2 - 120, 10), font_size=20, color=(255, 200, 0))
         return frame
 
-    def draw_status_icon(self, frame: np.ndarray, alerts: list[AlertEvent]) -> np.ndarray:
-        """Icon tròn trạng thái góc trên phải"""
+    def draw_status_icon(self, frame, alerts):
         h, w = frame.shape[:2]
         cx, cy, r = w - 40, 40, 25
         if not alerts:
@@ -839,9 +1284,9 @@ class OverlayRenderer:
             cv2.putText(frame, "OK", (cx - 12, cy + 6),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLOR_BLACK, 2)
         else:
-            severity_order = {SEVERITY_LOW: 0, SEVERITY_MEDIUM: 1,
-                              SEVERITY_HIGH: 2, SEVERITY_CRITICAL: 3}
-            top = max(alerts, key=lambda a: severity_order.get(a.severity, 0))
+            sev_ord = {SEVERITY_LOW: 0, SEVERITY_MEDIUM: 1,
+                       SEVERITY_HIGH: 2, SEVERITY_CRITICAL: 3}
+            top = max(alerts, key=lambda a: sev_ord.get(a.severity, 0))
             color = self.SEVERITY_COLORS.get(top.severity, COLOR_RED)
             cv2.circle(frame, (cx, cy), r, color, -1)
             cv2.putText(frame, "!", (cx - 4, cy + 8),
@@ -850,17 +1295,17 @@ class OverlayRenderer:
 
 
 # =============================================================================
-# MAIN DETECTOR – orchestrates everything
+# MAIN DETECTOR  (v2)
 # =============================================================================
-
 class BehaviorDetector:
     """
-    Bộ phát hiện hành vi chính.
-    Sử dụng:
-        detector = BehaviorDetector()
-        detector.run()          # chạy từ webcam
-        # hoặc xử lý từng frame:
-        result = detector.process_frame(frame)
+    v2 changes:
+      - Analyze face on CLEAN frame (before YOLO drawing)
+      - Face tracking via FaceTracker (IOU)
+      - Phone assigned to nearest person only
+      - EMA smoothing on EAR/MAR/Pose
+      - Separate blink counting from drowsy detection
+      - display_alerts (realtime) vs log_alerts (cooldown)
     """
 
     def __init__(self,
@@ -874,36 +1319,36 @@ class BehaviorDetector:
                  output_path: str = "output_behavior.avi"):
 
         print("=" * 65)
-        print("  BEHAVIOR DETECTOR – Classroom Attention Monitor (CAM)")
+        print("  BEHAVIOR DETECTOR v2 – Hệ thống giám sát tập trung học sinh")
         print("=" * 65)
 
-        self.camera_id       = camera_id
-        self.show_landmarks  = show_landmarks
-        self.show_metrics    = show_metrics
-        self.record_output   = record_output
-        self.output_path     = output_path
+        self.camera_id      = camera_id
+        self.show_landmarks = show_landmarks
+        self.show_metrics   = show_metrics
+        self.record_output  = record_output
+        self.output_path    = output_path
 
         self.yolo     = YOLODetector(yolo_model) if use_yolo else None
         self.analyzer = FacialAnalyzer()
         self.behavior = BehaviorAnalyzer()
+        self.tracker  = FaceTracker()
         self.renderer = OverlayRenderer()
         self.audio    = AudioManager(sound_path)
 
-        self.session_start   = datetime.now()
-        self.frame_count     = 0
-        self.all_alerts      = []
+        self.session_start  = datetime.now()
+        self.frame_count    = 0
+        self.all_alerts     = []
 
-        # Alert cooldown (tránh spam)
         self._last_alert_time: dict[str, float] = {}
-        self._alert_cooldown = 3.0  # giây
+        self._alert_cooldown = 8.0
 
-        print(f"  YOLO      : {'✅ YOLOv8' if (self.yolo and self.yolo.available) else '❌ Tắt'}")
-        print(f"  MediaPipe : {'✅ FaceMesh' if MP_AVAILABLE else '❌ Tắt'}")
-        print(f"  Dlib      : {'✅ Active' if DLIB_AVAILABLE else '❌ Tắt'}")
-        print(f"  Audio     : {'✅ ' + AUDIO_LIB if AUDIO_LIB else '❌ Tắt'}")
+        print(f"  YOLO      : {'OK YOLOv8' if (self.yolo and self.yolo.available) else 'OFF'}")
+        print(f"  MediaPipe : {'OK FaceMesh' if MP_AVAILABLE else 'OFF'}")
+        print(f"  Dlib      : {'OK Active' if DLIB_AVAILABLE else 'OFF'}")
+        print(f"  Audio     : {'OK ' + AUDIO_LIB if AUDIO_LIB else 'OFF'}")
         print("=" * 65)
 
-    def _should_alert(self, alert_type: str) -> bool:
+    def _should_log_alert(self, alert_type: str) -> bool:
         now = time.time()
         last = self._last_alert_time.get(alert_type, 0)
         if now - last > self._alert_cooldown:
@@ -911,90 +1356,136 @@ class BehaviorDetector:
             return True
         return False
 
-    def process_frame(self, frame: np.ndarray) -> dict:
-        """
-        Xử lý một frame, trả về dict chứa:
-          - 'frame'   : frame đã vẽ overlay
-          - 'alerts'  : list AlertEvent
-          - 'persons' : số người YOLO phát hiện
-          - 'phones'  : số điện thoại phát hiện
-          - 'faces'   : số khuôn mặt phân tích
-        """
-        self.frame_count += 1
-        all_alerts = []
+    @staticmethod
+    def _assign_phones_to_persons(persons, phones):
+        """Gán phone cho person gần nhất / overlap lớn nhất."""
+        result = {}
+        if not persons or not phones:
+            return result
+        for phone in phones:
+            best_idx = -1
+            best_overlap = 0.0
+            for i, person in enumerate(persons):
+                overlap = _bbox_overlap_ratio(phone, person)
+                if overlap > best_overlap:
+                    best_overlap = overlap
+                    best_idx = i
+            if best_idx >= 0 and best_overlap > 0.15:
+                result.setdefault(best_idx, []).append(phone)
+            elif best_idx < 0:
+                dists = [_center_distance(phone, p) for p in persons]
+                nearest = int(np.argmin(dists))
+                person_h = persons[nearest][3] - persons[nearest][1]
+                if dists[nearest] < person_h * 1.5:
+                    result.setdefault(nearest, []).append(phone)
+        return result
 
-        # ── YOLO detection ────────────────────────────────────────────────────
+    def process_frame(self, frame: np.ndarray) -> dict:
+        self.frame_count += 1
+
+        # 1. YOLO on CLEAN frame
         persons, phones = [], []
         if self.yolo and self.yolo.available:
             persons, phones, _ = self.yolo.detect(frame)
-            frame = self.yolo.draw_detections(frame, persons, phones)
 
-        # Multi-person alert
-        if len(persons) > 1:
-            frame = self.renderer.draw_multi_person_warning(frame, len(persons))
-            mp_alert = AlertEvent("MULTI_PERSON", SEVERITY_MEDIUM,
-                                  f"{len(persons)} học sinh trong khung hình", -1)
-            if self._should_alert("MULTI_PERSON"):
-                all_alerts.append(mp_alert)
-
-        # ── Facial analysis ───────────────────────────────────────────────────
+        # 2. Face analysis on CLEAN frame
         faces = self.analyzer.analyze(frame)
 
-        face_ids_seen = list(range(len(faces)))
-        for i, face_data in enumerate(faces):
-            # Vẽ landmarks
+        # 3. Face tracking
+        face_bboxes = [fd.get('bbox', (0, 0, 1, 1)) for fd in faces]
+        person_ids = self.tracker.update(face_bboxes)
+
+        # 4. Phone → person assignment
+        face_to_yolo = {}
+        if persons:
+            for fi, fb in enumerate(face_bboxes):
+                best_iou, best_pi = 0, -1
+                for pi, pb in enumerate(persons):
+                    iou = _bbox_iou(fb, pb)
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_pi = pi
+                if best_pi >= 0 and best_iou > 0.1:
+                    face_to_yolo[fi] = best_pi
+
+        phone_map = self._assign_phones_to_persons(persons, phones)
+
+        # 5. NOW draw YOLO (after analysis)
+        if self.yolo and self.yolo.available:
+            frame = self.yolo.draw_detections(frame, persons, phones)
+
+        if len(persons) > 1:
+            frame = self.renderer.draw_multi_person_warning(frame, len(persons))
+
+        # 6. Behavior + overlay per face
+        display_alerts = []
+        log_alerts     = []
+        raw_high       = []
+        visible_pids   = set()
+
+        for fi, (face_data, pid) in enumerate(zip(faces, person_ids)):
+            visible_pids.add(pid)
+            yolo_pi = face_to_yolo.get(fi, -1)
+            phones_this = phone_map.get(yolo_pi, [])
+
+            beh_alerts = self.behavior.analyze(pid, face_data, phones_this)
+
             if self.show_landmarks:
-                frame = self.renderer.draw_face_landmarks(frame, face_data)
+                frame = self.renderer.draw_face_landmarks(
+                    frame, face_data, person_id=pid, alerts=beh_alerts)
 
-            # Phân tích hành vi
-            behavior_alerts = self.behavior.analyze(i, face_data, phones)
-
-            for alert in behavior_alerts:
-                if self._should_alert(f"{i}_{alert.behavior_type}"):
-                    all_alerts.append(alert)
+            for alert in beh_alerts:
+                display_alerts.append(alert)
+                if alert.severity in (SEVERITY_HIGH, SEVERITY_CRITICAL):
+                    raw_high.append(alert)
+                if self._should_log_alert(f"{pid}_{alert.behavior_type}"):
+                    log_alerts.append(alert)
                     self.all_alerts.append(alert)
 
-        # No-face check
-        no_face_alerts = self.behavior.check_no_face(face_ids_seen)
-        for alert in no_face_alerts:
-            if self._should_alert(f"{alert.person_id}_NO_FACE"):
-                all_alerts.append(alert)
+        # Multi-person
+        if len(persons) > 1:
+            mp_alert = AlertEvent("MULTI_PERSON", SEVERITY_MEDIUM,
+                                  f"{len(persons)} học sinh trong khung hình", -1)
+            display_alerts.append(mp_alert)
+            if self._should_log_alert("MULTI_PERSON"):
+                log_alerts.append(mp_alert)
 
-        # ── Audio alarm ───────────────────────────────────────────────────────
-        high_alerts = [a for a in all_alerts
-                       if a.severity in (SEVERITY_HIGH, SEVERITY_CRITICAL)]
-        if high_alerts:
+        # No-face
+        nf_alerts = self.behavior.check_no_face(visible_pids)
+        for alert in nf_alerts:
+            display_alerts.append(alert)
+            if self._should_log_alert(f"{alert.person_id}_NO_FACE"):
+                log_alerts.append(alert)
+
+        # 7. Audio
+        if raw_high:
             self.audio.play()
         else:
             self.audio.stop()
 
-        # ── Overlay ───────────────────────────────────────────────────────────
+        # 8. Overlay
         if self.show_metrics:
             frame = self.renderer.draw_metrics_panel(
-                frame, self.behavior.states, all_alerts)
+                frame, self.behavior.states, display_alerts)
 
-        frame = self.renderer.draw_alert_banner(frame, all_alerts)
-        frame = self.renderer.draw_status_icon(frame, all_alerts)
+        frame = self.renderer.draw_alert_banner(frame, display_alerts)
+        frame = self.renderer.draw_status_icon(frame, display_alerts)
 
-        # FPS
-        if self.frame_count % 30 == 0:
-            self._fps_t = time.time()
-        fps_display = ""
         h, w = frame.shape[:2]
         cv2.putText(frame, f"Faces: {len(faces)}  |  F:{self.frame_count}",
                     (10, h - 65),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
 
         return {
-            'frame'  : frame,
-            'alerts' : all_alerts,
-            'persons': len(persons),
-            'phones' : len(phones),
-            'faces'  : len(faces),
+            'frame':          frame,
+            'alerts':         log_alerts,
+            'display_alerts': display_alerts,
+            'persons':        len(persons),
+            'phones':         len(phones),
+            'faces':          len(faces),
         }
 
     def run(self):
-        """Vòng lặp chính – đọc từ webcam và xử lý real-time"""
         cap = cv2.VideoCapture(self.camera_id)
         if not cap.isOpened():
             print(f"[ERROR] Không mở được camera {self.camera_id}")
@@ -1004,42 +1495,40 @@ class BehaviorDetector:
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         cap.set(cv2.CAP_PROP_FPS, 30)
 
-        actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
         vid_writer = None
         if self.record_output:
+            actual_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            actual_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             fourcc = cv2.VideoWriter_fourcc(*'MJPG')
             vid_writer = cv2.VideoWriter(
                 self.output_path, fourcc, 15, (actual_w, actual_h))
-            print(f"[REC] Đang ghi vào {self.output_path}")
 
-        print("\n▶  Đang chạy — nhấn 'q' để thoát, 'r' để reset, 's' để screenshot\n")
+        print("\n  Đang chạy — 'q' thoát, 'r' reset, 's' screenshot\n")
 
-        fps_t = time.time()
-        fps   = 0.0
+        fps_t    = time.time()
+        fps_hist = deque(maxlen=30)
 
         while True:
             ret, frame = cap.read()
             if not ret or frame is None:
-                print("[WARN] Không đọc được frame")
                 continue
 
-            # Xử lý
             result = self.process_frame(frame)
             out    = result['frame']
 
-            # FPS
-            fps_t2 = time.time()
-            elapsed = fps_t2 - fps_t
-            if elapsed > 0:
-                fps = 1.0 / elapsed
-            fps_t = fps_t2
+            now_t = time.time()
+            fps_hist.append(now_t - fps_t)
+            fps_t = now_t
+            if fps_hist:
+                avg_dt = sum(fps_hist) / len(fps_hist)
+                fps = 1.0 / max(avg_dt, 1e-6)
+            else:
+                fps = 0
             cv2.putText(out, f"FPS: {fps:.1f}",
                         (out.shape[1] - 100, 20),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (150, 150, 150), 1)
 
-            cv2.imshow("Behavior Detector – Classroom Attention Monitor", out)
+            cv2.imshow("Classroom Attention Monitor", out)
 
             if vid_writer:
                 vid_writer.write(out)
@@ -1048,15 +1537,15 @@ class BehaviorDetector:
             if key == ord('q'):
                 break
             elif key == ord('r'):
-                # Reset tất cả trạng thái
                 self.behavior.states.clear()
+                self.tracker = FaceTracker()
                 self._last_alert_time.clear()
-                print("[RESET] Đã reset trạng thái")
+                print("[RESET]")
             elif key == ord('s'):
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
                 fname = f"screenshot_{ts}.jpg"
                 cv2.imwrite(fname, out)
-                print(f"[SCREENSHOT] Đã lưu: {fname}")
+                print(f"[SCREENSHOT] {fname}")
 
         cap.release()
         if vid_writer:
@@ -1066,15 +1555,12 @@ class BehaviorDetector:
         self._print_session_summary()
 
     def _print_session_summary(self):
-        """In tóm tắt phiên"""
         duration = (datetime.now() - self.session_start).total_seconds() / 60
         print("\n" + "=" * 65)
         print("  SESSION SUMMARY")
         print("=" * 65)
         print(f"  Thời gian    : {duration:.2f} phút")
         print(f"  Tổng frames  : {self.frame_count}")
-
-        # Thống kê theo loại
         from collections import Counter
         type_counts = Counter(a.behavior_type for a in self.all_alerts)
         if type_counts:
@@ -1082,30 +1568,24 @@ class BehaviorDetector:
             for btype, count in type_counts.most_common():
                 print(f"    {btype:20s}: {count}")
         else:
-            print("  Không có cảnh báo trong phiên này ✅")
+            print("  Không có cảnh báo")
         print("=" * 65)
 
 
 # =============================================================================
 # ENTRY POINT
 # =============================================================================
-
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Behavior Detector – Classroom Attention Monitor")
-    parser.add_argument("--camera",      type=int,  default=0,
-                        help="Camera ID (mặc định: 0)")
-    parser.add_argument("--no-yolo",     action="store_true",
-                        help="Tắt YOLO detection")
-    parser.add_argument("--yolo-model",  type=str,  default="yolov8n.pt",
-                        help="YOLO model (yolov8n.pt, yolov8s.pt, ...)")
-    parser.add_argument("--record",      action="store_true",
-                        help="Ghi video output")
-    parser.add_argument("--no-landmarks", action="store_true",
-                        help="Ẩn facial landmarks")
-    parser.add_argument("--sound",       type=str,  default="alarm.wav",
-                        help="File âm thanh cảnh báo")
+    parser = argparse.ArgumentParser(
+        description="Behavior Detector v2 – Giám sát tập trung học sinh")
+    parser.add_argument("--camera",       type=int,  default=0)
+    parser.add_argument("--no-yolo",      action="store_true")
+    parser.add_argument("--yolo-model",   type=str,  default="yolov8n.pt")
+    parser.add_argument("--record",       action="store_true")
+    parser.add_argument("--no-landmarks", action="store_true")
+    parser.add_argument("--sound",        type=str,  default="alarm.wav")
     args = parser.parse_args()
 
     detector = BehaviorDetector(

@@ -1,7 +1,7 @@
 {
-  "name": "Driver Drowsiness Detection System",
-  "short_name": "DrowsinessDetect",
-  "description": "Real-time driver drowsiness detection using computer vision to enhance road safety",
+  "name": "He thong giam sat tap trung hoc sinh",
+  "short_name": "StudentMonitor",
+  "description": "Phat hien ngu gat va mat tap trung cua hoc sinh bang thi giac may tinh",
   "theme_color": "#ff6b6b",
   "background_color": "#ffffff",
   "display": "standalone",
